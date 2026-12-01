@@ -480,36 +480,25 @@ namespace JamaaTech.Smpp.Net.Client
             if (useSeparateConnections)
             {
                 //Create two separate sessions for sending and receiving
+                SmppClientSession recv = null;
+                SmppClientSession trans = null;
                 try
                 {
                     bindInfo.AllowReceive = true;
                     bindInfo.AllowTransmit = false;
-                    vRecv = SmppClientSession.Bind(bindInfo, timeOut, vSmppEncodingService);
-                    InitializeSession(vRecv);
-                }
-                catch
-                {
-                    ChangeState(SmppConnectionState.Closed);
-                    //Start reconnect timer
-                    StartTimer();
-                    throw;
-                }
-                //--
-                try
-                {
+                    recv = SmppClientSession.Bind(bindInfo, timeOut, vSmppEncodingService);
+                    vRecv = recv;
+                    InitializeSession(recv);
+                    //--
                     bindInfo.AllowReceive = false;
                     bindInfo.AllowTransmit = true;
-                    vTrans = SmppClientSession.Bind(bindInfo, timeOut, vSmppEncodingService);
-                    InitializeSession(vTrans);
+                    trans = SmppClientSession.Bind(bindInfo, timeOut, vSmppEncodingService);
+                    vTrans = trans;
+                    InitializeSession(trans);
                 }
                 catch
                 {
-                    try { vRecv.EndSession(); }
-                    catch {/*Silent catch*/}
-                    vRecv = null;
-                    ChangeState(SmppConnectionState.Closed);
-                    //Start reconnect timer
-                    StartTimer();
+                    AbandonOpen(recv, trans);
                     throw;
                 }
                 ChangeState(SmppConnectionState.Connected);
@@ -539,19 +528,13 @@ namespace JamaaTech.Smpp.Net.Client
                     }
                     else
                     {
-                        EndSessionQuietly(session);
-                        ChangeState(SmppConnectionState.Closed);
-                        //Start background timer
-                        StartTimer();
+                        AbandonOpen(session, null);
                         throw;
                     }
                 }
                 catch
                 {
-                    // A session that bound before the failure must not stay open unowned.
-                    EndSessionQuietly(session);
-                    ChangeState(SmppConnectionState.Closed);
-                    StartTimer();
+                    AbandonOpen(session, null);
                     throw;
                 }
             }
@@ -559,18 +542,51 @@ namespace JamaaTech.Smpp.Net.Client
 
         private void CloseSession()
         {
-            SmppConnectionState oldState = SmppConnectionState.Closed;
-
-            oldState = vState;
-            if (vState == SmppConnectionState.Closed) { return; }
-            vState = SmppConnectionState.Closed;
-
-            RaiseConnectionStateChangeEvent(SmppConnectionState.Closed, oldState);
+            SmppConnectionState oldState = vState;
+            if (oldState != SmppConnectionState.Closed)
+            {
+                vState = SmppConnectionState.Closed;
+                RaiseConnectionStateChangeEvent(SmppConnectionState.Closed, oldState);
+            }
+            // Drain the sessions even when already Closed: a session left behind in that state would
+            // otherwise survive Shutdown, still bound and accepting the SMSC's messages and receipts.
             // Take the sessions first: Shutdown and a connecting thread can close at the same time.
             var trans = Interlocked.Exchange(ref vTrans, null);
             var recv = Interlocked.Exchange(ref vRecv, null);
             if (trans != null) { trans.EndSession(); }
             if (recv != null && !ReferenceEquals(recv, trans)) { recv.EndSession(); }
+        }
+
+        /// <summary>
+        /// Unwinds a failed <see cref="OpenSession"/>. A session that bound before the failure must not
+        /// stay open unowned, or it would accept the SMSC's messages and receipts with nobody to hand
+        /// them to. The sessions leave the fields before the state changes, so the
+        /// <see cref="SmppClientSession.SessionClosed"/> handler that ending them queues finds nothing
+        /// left to close and does not report a second state change. A <see cref="ConnectionStateChanged"/>
+        /// handler that throws on Closed is logged rather than allowed to skip ending the sessions or to
+        /// replace the bind failure the caller rethrows.
+        /// </summary>
+        private void AbandonOpen(SmppClientSession first, SmppClientSession second)
+        {
+            Interlocked.CompareExchange(ref vRecv, null, first);
+            Interlocked.CompareExchange(ref vTrans, null, first);
+            if (second != null)
+            {
+                Interlocked.CompareExchange(ref vRecv, null, second);
+                Interlocked.CompareExchange(ref vTrans, null, second);
+            }
+            try { ChangeState(SmppConnectionState.Closed); }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "200027:SMPP ConnectionStateChanged handler failed while abandoning a failed bind");
+            }
+            finally
+            {
+                EndSessionQuietly(first);
+                if (!ReferenceEquals(second, first)) { EndSessionQuietly(second); }
+                //Start reconnect timer
+                StartTimer();
+            }
         }
 
         private static void EndSessionQuietly(SmppClientSession session)

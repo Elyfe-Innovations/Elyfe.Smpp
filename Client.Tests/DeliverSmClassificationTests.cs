@@ -174,6 +174,60 @@ public class DeliverSmClassificationTests
         }
     }
 
+    [Theory]
+    [InlineData(true, CommandType.BindReceiver, false)]
+    [InlineData(true, CommandType.BindReceiver, true)]
+    [InlineData(false, CommandType.BindTransceiver, false)]
+    [InlineData(false, CommandType.BindTransceiver, true)]
+    public async Task A_session_that_binds_but_fails_to_initialise_is_ended_not_left_open(
+        bool separateConnections, CommandType bindCommand, bool stateHandlerThrows)
+    {
+        // The SMSC can accept a bind that the client then fails to set up: a keep-alive under 1000 ms is
+        // rejected by EnquireLinkInterval. With separate connections the bound receiver stayed open with
+        // no owner, even past Shutdown, accepting the SMSC's messages and receipts.
+        await using var smsc = new FakeSmsc();
+        var client = new SmppClient
+        {
+            AutoReconnectDelay = 60_000,
+            KeepAliveInterval = 500,
+            Properties =
+            {
+                Host = "127.0.0.1",
+                Port = (ushort)smsc.Port,
+                SystemId = "esme",
+                Password = "pw",
+                SystemType = "",
+                InterfaceVersion = InterfaceVersion.v34,
+                UseSeparateConnections = separateConnections
+            }
+        };
+        var states = new ConcurrentQueue<JamaaTech.Smpp.Net.Client.SmppConnectionState>();
+        client.ConnectionStateChanged += (_, e) =>
+        {
+            states.Enqueue(e.CurrentState);
+            // A subscriber that fails on Closed must neither keep the session open nor mask the bind failure.
+            if (stateHandlerThrows && e.CurrentState == JamaaTech.Smpp.Net.Client.SmppConnectionState.Closed)
+                throw new InvalidOperationException("subscriber failure");
+        };
+        try
+        {
+            var connect = Task.Run(() => client.ForceConnect(5000));
+            await smsc.RespondToBindAsync(await smsc.AcceptBindRequestAsync(bindCommand));
+
+            await Assert.ThrowsAsync<ArgumentException>(() => connect);
+            Assert.True(await smsc.SessionEndsAsync(TimeSpan.FromSeconds(5)), "The bound session was left open.");
+            Assert.Equal(JamaaTech.Smpp.Net.Client.SmppConnectionState.Closed, client.ConnectionState);
+            // Closed is reported once: ending the abandoned session must not raise a second Closed.
+            Assert.Equal(
+                [JamaaTech.Smpp.Net.Client.SmppConnectionState.Connecting, JamaaTech.Smpp.Net.Client.SmppConnectionState.Closed],
+                states);
+        }
+        finally
+        {
+            client.Dispose();
+        }
+    }
+
     /// <summary>A real <see cref="SmppClient"/> bound as a transceiver to a <see cref="FakeSmsc"/>.</summary>
     private sealed class Harness : IAsyncDisposable
     {
@@ -286,19 +340,24 @@ public class DeliverSmClassificationTests
         }
 
         /// <summary>Accepts the connection and reads the bind, leaving it unanswered.</summary>
-        public async Task<PDU> AcceptBindRequestAsync()
+        public async Task<PDU> AcceptBindRequestAsync(CommandType expected = CommandType.BindTransceiver)
         {
             _connection = await _listener.AcceptTcpClientAsync(_stop.Token);
             _stream = _connection.GetStream();
             var bind = await ReadAsync(_stop.Token);
-            Assert.Equal(CommandType.BindTransceiver, bind.Header.CommandType);
+            Assert.Equal(expected, bind.Header.CommandType);
             return bind;
         }
 
         public async Task RespondToBindAsync(PDU bind)
         {
-            var resp = (BindTransceiverResp)PDU.CreatePDU(
-                new PDUHeader(CommandType.BindTransceiverResp, bind.Header.SequenceNumber), _encoding);
+            var command = bind.Header.CommandType switch
+            {
+                CommandType.BindReceiver => CommandType.BindReceiverResp,
+                CommandType.BindTransmitter => CommandType.BindTransmitterResp,
+                _ => CommandType.BindTransceiverResp
+            };
+            var resp = (BindResponse)PDU.CreatePDU(new PDUHeader(command, bind.Header.SequenceNumber), _encoding);
             resp.SystemID = "FakeSMSC";
             await WriteAsync(resp);
         }
