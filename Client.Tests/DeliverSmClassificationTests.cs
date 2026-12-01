@@ -1,0 +1,434 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
+using JamaaTech.Smpp.Net.Client;
+using JamaaTech.Smpp.Net.Lib;
+using JamaaTech.Smpp.Net.Lib.Protocol;
+using JamaaTech.Smpp.Net.Lib.Protocol.Tlv;
+using JamaaTech.Smpp.Net.Lib.Util;
+using Microsoft.Extensions.Logging;
+
+namespace Elyfe.Smpp.Client.Tests;
+
+/// <summary>
+/// How <see cref="SmppClient"/> sorts what an SMSC pushes to it. A real client binds to a fake SMSC over
+/// loopback TCP, which then sends <c>deliver_sm</c> and <c>data_sm</c> PDUs the way a carrier does.
+/// </summary>
+public class DeliverSmClassificationTests
+{
+    private const string Subscriber = "231000000001";
+    private const string ShortCode = "4646";
+    private const string CodeText = "MILPROMO42";
+
+    [Theory]
+    [InlineData(0x00)] // default
+    [InlineData(0x01)] // datagram mode
+    [InlineData(0x02)] // forward mode
+    [InlineData(0x03)] // store and forward
+    [InlineData(0x40)] // UDHI: a concatenated message part
+    [InlineData(0x80)] // reply path
+    [InlineData(0xC3)]
+    public void Default_message_type_is_mobile_originated(byte esmClass) =>
+        Assert.Equal(SmppClient.DeliveryKind.MobileOriginated, SmppClient.ClassifyDelivery((EsmClass)esmClass));
+
+    [Theory]
+    [InlineData(0x04)]
+    [InlineData(0x44)]
+    public void Receipt_message_type_is_a_delivery_receipt(byte esmClass) =>
+        Assert.Equal(SmppClient.DeliveryKind.DeliveryReceipt, SmppClient.ClassifyDelivery((EsmClass)esmClass));
+
+    [Theory]
+    [InlineData(0x08)] // SME delivery acknowledgement
+    [InlineData(0x10)] // manual/user acknowledgement
+    [InlineData(0x18)] // conversation abort
+    [InlineData(0x20)] // intermediate delivery notification
+    public void Other_message_types_are_unclassified(byte esmClass) =>
+        Assert.Equal(SmppClient.DeliveryKind.Unclassified, SmppClient.ClassifyDelivery((EsmClass)esmClass));
+
+    public static TheoryData<byte> EveryEsmClass()
+    {
+        var data = new TheoryData<byte>();
+        for (var value = 0; value <= byte.MaxValue; value++)
+            data.Add((byte)value);
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(EveryEsmClass))]
+    public void Classification_matches_the_previous_dispatch_for_every_esm_class(byte esmClass)
+    {
+        // The rules the client used before unclassified PDUs were logged.
+        var previous = (esmClass | 0xC3) == 0xC3
+            ? SmppClient.DeliveryKind.MobileOriginated
+            : (esmClass & 0x04) == 0x04
+                ? SmppClient.DeliveryKind.DeliveryReceipt
+                : SmppClient.DeliveryKind.Unclassified;
+        Assert.Equal(previous, SmppClient.ClassifyDelivery((EsmClass)esmClass));
+    }
+
+    [Fact]
+    public async Task A_deliver_sm_from_a_subscriber_raises_MessageReceived()
+    {
+        await using var harness = await Harness.StartAsync();
+
+        var response = await harness.Smsc.PushAsync(CommandType.DeliverSm, EsmClass.Default, CodeText);
+
+        Assert.Equal(SmppErrorCode.ESME_ROK, response.Header.ErrorCode);
+        var received = await harness.NextReceivedAsync();
+        Assert.Equal(CodeText, received.Text);
+        Assert.Equal(Subscriber, received.SourceAddress);
+        Assert.Equal(ShortCode, received.DestinationAddress);
+        Assert.Empty(harness.Delivered);
+    }
+
+    [Fact]
+    public async Task A_data_sm_from_a_subscriber_raises_MessageReceived()
+    {
+        await using var harness = await Harness.StartAsync();
+
+        var response = await harness.Smsc.PushAsync(CommandType.DataSm, EsmClass.Default, CodeText);
+
+        Assert.Equal(SmppErrorCode.ESME_ROK, response.Header.ErrorCode);
+        var received = await harness.NextReceivedAsync();
+        Assert.Equal(CodeText, received.Text);
+        Assert.Equal(ShortCode, received.DestinationAddress);
+    }
+
+    [Fact]
+    public async Task A_delivery_receipt_raises_MessageDelivered_not_MessageReceived()
+    {
+        await using var harness = await Harness.StartAsync();
+
+        var response = await harness.Smsc.PushAsync(CommandType.DeliverSm, EsmClass.DeliveryReceipt, "id:1 stat:DELIVRD");
+
+        Assert.Equal(SmppErrorCode.ESME_ROK, response.Header.ErrorCode);
+        await harness.WaitUntilAsync(() => !harness.Delivered.IsEmpty);
+        Assert.Empty(harness.Received);
+    }
+
+    [Fact]
+    public async Task An_unclassified_deliver_sm_is_acknowledged_and_logged_without_its_content()
+    {
+        await using var harness = await Harness.StartAsync();
+
+        var response = await harness.Smsc.PushAsync(CommandType.DeliverSm, (EsmClass)0x20, CodeText);
+
+        Assert.Equal(SmppErrorCode.ESME_ROK, response.Header.ErrorCode);
+        var warning = await harness.WaitForLogAsync(entry => entry.Message.StartsWith("200024:"));
+        Assert.Equal(LogLevel.Warning, warning.Level);
+        Assert.Contains("0x20", warning.Message);
+        Assert.Contains("DeliverSm", warning.Message);
+        Assert.Empty(harness.Received);
+        Assert.Empty(harness.Delivered);
+        harness.AssertNoLogAboveDebugContains(Subscriber, CodeText);
+    }
+
+    [Fact]
+    public async Task A_subscriber_message_with_no_handler_attached_is_rejected_for_redelivery()
+    {
+        await using var harness = await Harness.StartAsync(subscribe: false);
+
+        var response = await harness.Smsc.PushAsync(CommandType.DeliverSm, EsmClass.Default, CodeText);
+
+        // A temporary error, so the SMSC retries (on another bind) instead of the message being lost.
+        Assert.Equal(SmppErrorCode.ESME_RX_T_APPN, response.Header.ErrorCode);
+        var warning = await harness.WaitForLogAsync(entry => entry.Message.StartsWith("200025:"));
+        Assert.Equal(LogLevel.Warning, warning.Level);
+        harness.AssertNoLogAboveDebugContains(Subscriber, CodeText);
+    }
+
+    [Fact]
+    public async Task A_client_shut_down_while_binding_closes_the_session_it_opens()
+    {
+        // The SMS connector replaced a just-started client before its first bind finished. The old client
+        // then bound with no handlers and acknowledged every message the SMSC sent it, losing them (#1152).
+        await using var smsc = new FakeSmsc();
+        var logs = new CapturingLoggerFactory();
+        var client = new SmppClient(logs)
+        {
+            AutoReconnectDelay = 60_000,
+            Properties =
+            {
+                Host = "127.0.0.1",
+                Port = (ushort)smsc.Port,
+                SystemId = "esme",
+                Password = "pw",
+                SystemType = "",
+                InterfaceVersion = InterfaceVersion.v34
+            }
+        };
+        try
+        {
+            client.Start();
+            var bind = await smsc.AcceptBindRequestAsync();
+            client.Shutdown();
+            await smsc.RespondToBindAsync(bind);
+
+            Assert.True(await smsc.SessionEndsAsync(TimeSpan.FromSeconds(5)), "The late bind was left open.");
+            Assert.Equal(JamaaTech.Smpp.Net.Client.SmppConnectionState.Closed, client.ConnectionState);
+            Assert.Contains(logs.Entries, entry => entry.Level == LogLevel.Warning && entry.Message.StartsWith("200026:"));
+        }
+        finally
+        {
+            client.Dispose();
+        }
+    }
+
+    /// <summary>A real <see cref="SmppClient"/> bound as a transceiver to a <see cref="FakeSmsc"/>.</summary>
+    private sealed class Harness : IAsyncDisposable
+    {
+        private readonly SmppClient _client;
+
+        private Harness(SmppClient client, FakeSmsc smsc, CapturingLoggerFactory logs, bool subscribe)
+        {
+            _client = client;
+            Smsc = smsc;
+            Logs = logs;
+            if (!subscribe)
+                return;
+            client.MessageReceived += (_, e) => Received.Enqueue((TextMessage)e.ShortMessage);
+            client.MessageDelivered += (_, e) => Delivered.Enqueue((TextMessage)e.ShortMessage);
+        }
+
+        public FakeSmsc Smsc { get; }
+        public CapturingLoggerFactory Logs { get; }
+        public ConcurrentQueue<TextMessage> Received { get; } = new();
+        public ConcurrentQueue<TextMessage> Delivered { get; } = new();
+
+        public static async Task<Harness> StartAsync(bool subscribe = true)
+        {
+            var smsc = new FakeSmsc();
+            var logs = new CapturingLoggerFactory();
+            var client = new SmppClient(logs)
+            {
+                AutoReconnectDelay = 0,
+                Properties =
+                {
+                    Host = "127.0.0.1",
+                    Port = (ushort)smsc.Port,
+                    SystemId = "esme",
+                    Password = "pw",
+                    SystemType = "",
+                    InterfaceVersion = InterfaceVersion.v34,
+                    DefaultServiceType = ServiceType.DEFAULT,
+                    DefaultEncoding = DataCoding.SMSCDefault
+                }
+            };
+            var harness = new Harness(client, smsc, logs, subscribe);
+            var bound = smsc.AcceptBindAsync();
+            await Task.Run(() => client.ForceConnect(5000));
+            await bound;
+            Assert.Equal(JamaaTech.Smpp.Net.Client.SmppConnectionState.Connected, client.ConnectionState);
+            return harness;
+        }
+
+        public async Task<TextMessage> NextReceivedAsync()
+        {
+            await WaitUntilAsync(() => !Received.IsEmpty);
+            Received.TryDequeue(out var message);
+            return message!;
+        }
+
+        public async Task<CapturedLog> WaitForLogAsync(Func<CapturedLog, bool> match)
+        {
+            CapturedLog? found = null;
+            await WaitUntilAsync(() => (found = Logs.Entries.FirstOrDefault(match)) is not null);
+            return found!;
+        }
+
+        public void AssertNoLogAboveDebugContains(params string[] secrets)
+        {
+            foreach (var entry in Logs.Entries.Where(e => e.Level > LogLevel.Debug))
+            foreach (var secret in secrets)
+                Assert.DoesNotContain(secret, entry.Message);
+        }
+
+        public async Task WaitUntilAsync(Func<bool> condition)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (!condition())
+            {
+                Assert.True(DateTime.UtcNow < deadline, "Timed out waiting for the SMPP client.");
+                await Task.Delay(20);
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _client.Shutdown();
+            await Smsc.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// Just enough of an SMSC: accepts one transceiver bind, answers enquire_link, and pushes
+    /// deliver_sm / data_sm PDUs, returning the client's response to each.
+    /// </summary>
+    private sealed class FakeSmsc : IAsyncDisposable
+    {
+        private readonly SmppEncodingService _encoding = new();
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly ConcurrentDictionary<uint, TaskCompletionSource<PDU>> _pending = new();
+        private readonly CancellationTokenSource _stop = new();
+        private TcpClient? _connection;
+        private NetworkStream? _stream;
+        private Task? _reader;
+        private uint _sequence = 1000;
+
+        public FakeSmsc() => _listener.Start();
+
+        public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
+
+        public async Task AcceptBindAsync()
+        {
+            await RespondToBindAsync(await AcceptBindRequestAsync());
+            _reader = Task.Run(ReadLoopAsync);
+        }
+
+        /// <summary>Accepts the connection and reads the bind, leaving it unanswered.</summary>
+        public async Task<PDU> AcceptBindRequestAsync()
+        {
+            _connection = await _listener.AcceptTcpClientAsync(_stop.Token);
+            _stream = _connection.GetStream();
+            var bind = await ReadAsync(_stop.Token);
+            Assert.Equal(CommandType.BindTransceiver, bind.Header.CommandType);
+            return bind;
+        }
+
+        public async Task RespondToBindAsync(PDU bind)
+        {
+            var resp = (BindTransceiverResp)PDU.CreatePDU(
+                new PDUHeader(CommandType.BindTransceiverResp, bind.Header.SequenceNumber), _encoding);
+            resp.SystemID = "FakeSMSC";
+            await WriteAsync(resp);
+        }
+
+        /// <summary>True when the client unbinds or drops the connection within the timeout.</summary>
+        public async Task<bool> SessionEndsAsync(TimeSpan timeout)
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+            deadline.CancelAfter(timeout);
+            try
+            {
+                while (true)
+                {
+                    var pdu = await ReadAsync(deadline.Token);
+                    if (pdu.Header.CommandType == CommandType.UnBind)
+                        return true;
+                    if (pdu is RequestPDU request)
+                        await WriteAsync(request.CreateDefaultResponse());
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+            catch (Exception exception) when (exception is IOException or EndOfStreamException)
+            {
+                return true;
+            }
+        }
+
+        public async Task<PDU> PushAsync(CommandType command, EsmClass esmClass, string text)
+        {
+            var sequence = Interlocked.Increment(ref _sequence);
+            var pdu = (SingleDestinationPDU)PDU.CreatePDU(new PDUHeader(command, sequence), _encoding);
+            pdu.EsmClass = esmClass;
+            pdu.SourceAddress.Address = Subscriber;
+            pdu.DestinationAddress.Address = ShortCode;
+            if (pdu is DataSm)
+            {
+                // data_sm has no short_message field: the text travels in the message_payload TLV.
+                var payload = _encoding.GetBytesFromString(text, DataCoding.ASCII);
+                pdu.Tlv.Add(new Tlv(Tag.message_payload, (ushort)payload.Length, payload));
+                pdu.DataCoding = DataCoding.ASCII;
+            }
+            else
+            {
+                pdu.SetMessageText(text, DataCoding.ASCII);
+            }
+            var response = new TaskCompletionSource<PDU>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _pending[sequence] = response;
+            await WriteAsync(pdu);
+            return await response.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        private async Task ReadLoopAsync()
+        {
+            try
+            {
+                while (!_stop.IsCancellationRequested)
+                {
+                    var pdu = await ReadAsync(_stop.Token);
+                    if (pdu.Header.CommandType == CommandType.EnquireLink)
+                        await WriteAsync(((RequestPDU)pdu).CreateDefaultResponse());
+                    else if (_pending.TryRemove(pdu.Header.SequenceNumber, out var waiter))
+                        waiter.TrySetResult(pdu);
+                }
+            }
+            catch (Exception) when (_stop.IsCancellationRequested)
+            {
+            }
+            catch (IOException)
+            {
+            }
+        }
+
+        private async Task<PDU> ReadAsync(CancellationToken cancellationToken)
+        {
+            var headerBytes = await ReadExactlyAsync(16, cancellationToken);
+            var header = PDUHeader.Parse(new ByteBuffer(headerBytes), _encoding);
+            var pdu = PDU.CreatePDU(header, _encoding);
+            var bodyLength = (int)header.CommandLength - 16;
+            if (bodyLength > 0)
+                pdu.SetBodyData(new ByteBuffer(await ReadExactlyAsync(bodyLength, cancellationToken)));
+            return pdu;
+        }
+
+        private async Task<byte[]> ReadExactlyAsync(int count, CancellationToken cancellationToken)
+        {
+            var buffer = new byte[count];
+            await _stream!.ReadExactlyAsync(buffer, cancellationToken);
+            return buffer;
+        }
+
+        private async Task WriteAsync(PDU pdu) => await _stream!.WriteAsync(pdu.GetBytes(), _stop.Token);
+
+        public async ValueTask DisposeAsync()
+        {
+            _stop.Cancel();
+            _connection?.Dispose();
+            _listener.Stop();
+            if (_reader is not null)
+                await _reader;
+        }
+    }
+
+    private sealed record CapturedLog(LogLevel Level, string Category, string Message);
+
+    private sealed class CapturingLoggerFactory : ILoggerFactory
+    {
+        public ConcurrentQueue<CapturedLog> Entries { get; } = new();
+
+        public ILogger CreateLogger(string categoryName) => new CapturingLogger(categoryName, Entries);
+
+        public void AddProvider(ILoggerProvider provider)
+        {
+        }
+
+        public void Dispose()
+        {
+        }
+
+        private sealed class CapturingLogger(string category, ConcurrentQueue<CapturedLog> entries) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+                Func<TState, Exception?, string> formatter) =>
+                entries.Enqueue(new CapturedLog(logLevel, category, formatter(state, exception)));
+        }
+    }
+}
