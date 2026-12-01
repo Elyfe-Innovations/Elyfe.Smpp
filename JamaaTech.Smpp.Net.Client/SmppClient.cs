@@ -45,7 +45,10 @@ namespace JamaaTech.Smpp.Net.Client
         private string vName;
         private int vKeepAliveInterval;
         private SendMessageCallBack vSendMessageCallBack;
-        private bool vStarted;
+        private volatile bool vStarted;
+        // Bumped by Shutdown. A connect that began before a shutdown closes the session it opens,
+        // so a client that was shut down mid-connect never leaves a bound session behind.
+        private int vShutdownGeneration;
         private SmppEncodingService vSmppEncodingService;
         //--
         private static TraceSwitch vTraceSwitch = new TraceSwitch("SmppClientSwitch", "SmppClient trace switch");
@@ -358,7 +361,7 @@ namespace JamaaTech.Smpp.Net.Client
         /// </summary>
         public virtual void ForceConnect()
         {
-            Open(vTimeOut);
+            Open(vTimeOut, Volatile.Read(ref vShutdownGeneration));
         }
 
         /// <summary>
@@ -367,7 +370,7 @@ namespace JamaaTech.Smpp.Net.Client
         /// <param name="timeout">A time in miliseconds after which a connection operation times out</param>
         public virtual void ForceConnect(int timeout)
         {
-            Open(timeout);
+            Open(timeout, Volatile.Read(ref vShutdownGeneration));
         }
 
         /// <summary>
@@ -377,6 +380,9 @@ namespace JamaaTech.Smpp.Net.Client
         {
             if (!vStarted) { return; }
             vStarted = false;
+            // After clearing vStarted: a reconnect timer that still saw the client started read the
+            // generation before this increment, so its connect closes whatever it opens.
+            Interlocked.Increment(ref vShutdownGeneration);
             StopTimer();
             CloseSession();
             RaiseStateChangedEvent(false);
@@ -393,7 +399,7 @@ namespace JamaaTech.Smpp.Net.Client
         #endregion
 
         #region Helper Methods
-        private void Open(int timeOut)
+        private void Open(int timeOut, int shutdownGeneration)
         {
             // Wait(0) takes the slot only if no other thread is connecting; the loser
             // then waits for the winner and reports the winner's outcome. A SemaphoreSlim
@@ -427,6 +433,13 @@ namespace JamaaTech.Smpp.Net.Client
                         vLastException = ex; throw;
                     }
                     vLastException = null;
+                    if (shutdownGeneration != Volatile.Read(ref vShutdownGeneration))
+                    {
+                        // Shut down while binding. Nothing is listening to this client any more, so a session
+                        // left open would accept the SMSC's messages and receipts and lose them.
+                        _logger.LogWarning("200026:SMPP bind completed after the client was shut down; closing the session");
+                        CloseSession();
+                    }
                 }
                 finally
                 {
@@ -467,36 +480,25 @@ namespace JamaaTech.Smpp.Net.Client
             if (useSeparateConnections)
             {
                 //Create two separate sessions for sending and receiving
+                SmppClientSession recv = null;
+                SmppClientSession trans = null;
                 try
                 {
                     bindInfo.AllowReceive = true;
                     bindInfo.AllowTransmit = false;
-                    vRecv = SmppClientSession.Bind(bindInfo, timeOut, vSmppEncodingService);
-                    InitializeSession(vRecv);
-                }
-                catch
-                {
-                    ChangeState(SmppConnectionState.Closed);
-                    //Start reconnect timer
-                    StartTimer();
-                    throw;
-                }
-                //--
-                try
-                {
+                    recv = SmppClientSession.Bind(bindInfo, timeOut, vSmppEncodingService);
+                    vRecv = recv;
+                    InitializeSession(recv);
+                    //--
                     bindInfo.AllowReceive = false;
                     bindInfo.AllowTransmit = true;
-                    vTrans = SmppClientSession.Bind(bindInfo, timeOut, vSmppEncodingService);
-                    InitializeSession(vTrans);
+                    trans = SmppClientSession.Bind(bindInfo, timeOut, vSmppEncodingService);
+                    vTrans = trans;
+                    InitializeSession(trans);
                 }
                 catch
                 {
-                    try { vRecv.EndSession(); }
-                    catch {/*Silent catch*/}
-                    vRecv = null;
-                    ChangeState(SmppConnectionState.Closed);
-                    //Start reconnect timer
-                    StartTimer();
+                    AbandonOpen(recv, trans);
                     throw;
                 }
                 ChangeState(SmppConnectionState.Connected);
@@ -506,9 +508,10 @@ namespace JamaaTech.Smpp.Net.Client
                 //Use a single session for both sending and receiving
                 bindInfo.AllowTransmit = true;
                 bindInfo.AllowReceive = true;
+                SmppClientSession session = null;
                 try
                 {
-                    SmppClientSession session = SmppClientSession.Bind(bindInfo, timeOut, vSmppEncodingService);
+                    session = SmppClientSession.Bind(bindInfo, timeOut, vSmppEncodingService);
                     vTrans = session;
                     vRecv = session;
                     InitializeSession(session);
@@ -525,16 +528,13 @@ namespace JamaaTech.Smpp.Net.Client
                     }
                     else
                     {
-                        ChangeState(SmppConnectionState.Closed);
-                        //Start background timer
-                        StartTimer();
+                        AbandonOpen(session, null);
                         throw;
                     }
                 }
                 catch
                 {
-                    ChangeState(SmppConnectionState.Closed);
-                    StartTimer();
+                    AbandonOpen(session, null);
                     throw;
                 }
             }
@@ -542,17 +542,58 @@ namespace JamaaTech.Smpp.Net.Client
 
         private void CloseSession()
         {
-            SmppConnectionState oldState = SmppConnectionState.Closed;
+            SmppConnectionState oldState = vState;
+            if (oldState != SmppConnectionState.Closed)
+            {
+                vState = SmppConnectionState.Closed;
+                RaiseConnectionStateChangeEvent(SmppConnectionState.Closed, oldState);
+            }
+            // Drain the sessions even when already Closed: a session left behind in that state would
+            // otherwise survive Shutdown, still bound and accepting the SMSC's messages and receipts.
+            // Take the sessions first: Shutdown and a connecting thread can close at the same time.
+            var trans = Interlocked.Exchange(ref vTrans, null);
+            var recv = Interlocked.Exchange(ref vRecv, null);
+            if (trans != null) { trans.EndSession(); }
+            if (recv != null && !ReferenceEquals(recv, trans)) { recv.EndSession(); }
+        }
 
-            oldState = vState;
-            if (vState == SmppConnectionState.Closed) { return; }
-            vState = SmppConnectionState.Closed;
+        /// <summary>
+        /// Unwinds a failed <see cref="OpenSession"/>. A session that bound before the failure must not
+        /// stay open unowned, or it would accept the SMSC's messages and receipts with nobody to hand
+        /// them to. The sessions leave the fields before the state changes, so the
+        /// <see cref="SmppClientSession.SessionClosed"/> handler that ending them queues finds nothing
+        /// left to close and does not report a second state change. A <see cref="ConnectionStateChanged"/>
+        /// handler that throws on Closed is logged rather than allowed to skip ending the sessions or to
+        /// replace the bind failure the caller rethrows.
+        /// </summary>
+        private void AbandonOpen(SmppClientSession first, SmppClientSession second)
+        {
+            Interlocked.CompareExchange(ref vRecv, null, first);
+            Interlocked.CompareExchange(ref vTrans, null, first);
+            if (second != null)
+            {
+                Interlocked.CompareExchange(ref vRecv, null, second);
+                Interlocked.CompareExchange(ref vTrans, null, second);
+            }
+            try { ChangeState(SmppConnectionState.Closed); }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "200027:SMPP ConnectionStateChanged handler failed while abandoning a failed bind");
+            }
+            finally
+            {
+                EndSessionQuietly(first);
+                if (!ReferenceEquals(second, first)) { EndSessionQuietly(second); }
+                //Start reconnect timer
+                StartTimer();
+            }
+        }
 
-            RaiseConnectionStateChangeEvent(SmppConnectionState.Closed, oldState);
-            if (vTrans != null) { vTrans.EndSession(); }
-            if (vRecv != null) { vRecv.EndSession(); }
-            vTrans = null;
-            vRecv = null;
+        private static void EndSessionQuietly(SmppClientSession session)
+        {
+            if (session == null) { return; }
+            try { session.EndSession(); }
+            catch { /*Already closed*/ }
         }
 
         private void InitializeSession(SmppClientSession session)
@@ -567,7 +608,7 @@ namespace JamaaTech.Smpp.Net.Client
             SmppConnectionState oldState = SmppConnectionState.Closed;
             oldState = vState;
             vState = newState;
-            vProperties.SmscId = newState == SmppConnectionState.Connected ? vTrans.SmscID : "";
+            vProperties.SmscId = newState == SmppConnectionState.Connected ? vTrans?.SmscID ?? "" : "";
             RaiseConnectionStateChangeEvent(newState, oldState);
         }
 
@@ -624,7 +665,11 @@ namespace JamaaTech.Smpp.Net.Client
             try { message = MessageFactory.CreateMessage(pdu); }
             catch (SmppException smppEx)
             {
-                _logger.LogError(smppEx, "200019:SMPP message decoding failure - {ErrorCode} - {Pdu}", smppEx.ErrorCode, new ByteBuffer(pdu.GetBytes()).DumpString());
+                // The PDU holds the subscriber's number and text: log its shape, dump it only at Debug.
+                _logger.LogError(smppEx, "200019:SMPP message decoding failure - {ErrorCode} - {CommandType} esm_class 0x{EsmClass:X2} data_coding {DataCoding} ({CommandLength} bytes)",
+                    smppEx.ErrorCode, pdu.Header.CommandType, (byte)pdu.EsmClass, pdu.DataCoding, pdu.Header.CommandLength);
+                if (_logger.IsEnabled(LogLevel.Debug))
+                    _logger.LogDebug("200019:Undecodable PDU: {Pdu}", new ByteBuffer(pdu.GetBytes()).DumpString());
                 if (vTraceSwitch.TraceError)
                 {
                     Trace.WriteLine(string.Format(
@@ -638,7 +683,10 @@ namespace JamaaTech.Smpp.Net.Client
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "200019:SMPP message decoding failure - {Pdu}", new ByteBuffer(pdu.GetBytes()).DumpString());
+                _logger.LogError(ex, "200019:SMPP message decoding failure - {CommandType} esm_class 0x{EsmClass:X2} data_coding {DataCoding} ({CommandLength} bytes)",
+                    pdu.Header.CommandType, (byte)pdu.EsmClass, pdu.DataCoding, pdu.Header.CommandLength);
+                if (_logger.IsEnabled(LogLevel.Debug))
+                    _logger.LogDebug("200019:Undecodable PDU: {Pdu}", new ByteBuffer(pdu.GetBytes()).DumpString());
                 if (vTraceSwitch.TraceError)
                 {
                     Trace.WriteLine(string.Format(
@@ -664,11 +712,31 @@ namespace JamaaTech.Smpp.Net.Client
                     Trace.WriteLine(string.Format("PduReceived: message: DestinationAddress:{0}, MessageCount:{1}, ReceiptedMessageId:{2}, RegisterDeliveryNotification:{3}, SegmentID:{4}, SequenceNumber:{5}, SourceAddress:{6}, UserMessageReference:{7}",
                                                     message.DestinationAddress, message.MessageCount, message.ReceiptedMessageId, message.RegisterDeliveryNotification, message.SegmentID, message.SequenceNumber, message.SourceAddress, message.UserMessageReference));
             }
-            //If we have just a normal message
-            if ((((byte)pdu.EsmClass) | 0xc3) == 0xc3)
-            { RaiseMessageReceivedEvent(message); }
-            //Or if we have received a delivery receipt
-            else if ((pdu.EsmClass & EsmClass.DeliveryReceipt) == EsmClass.DeliveryReceipt)
+            switch (ClassifyDelivery(pdu.EsmClass))
+            {
+                case DeliveryKind.MobileOriginated:
+                    if (MessageReceived == null)
+                    {
+                        // Nobody can process it. A temporary error lets the SMSC redeliver it, where an
+                        // acknowledgement would lose it.
+                        _logger.LogWarning(
+                            "200025:SMPP {CommandType} carries a mobile-originated message but no MessageReceived handler is attached; rejected with ESME_RX_T_APPN so the SMSC can redeliver it",
+                            pdu.Header.CommandType);
+                        e.Response = pdu.CreateDefaultResponse();
+                        e.Response.Header.ErrorCode = SmppErrorCode.ESME_RX_T_APPN;
+                        return;
+                    }
+                    RaiseMessageReceivedEvent(message);
+                    return;
+                case DeliveryKind.Unclassified:
+                    // Acknowledged (the default response) but neither a message nor a receipt, so nothing
+                    // downstream sees it. Say so: a silent drop here once looked like "the SMSC sends nothing".
+                    _logger.LogWarning(
+                        "200024:SMPP {CommandType} with esm_class 0x{EsmClass:X2} is neither a mobile-originated message nor a delivery receipt; it was acknowledged and not processed",
+                        pdu.Header.CommandType, (byte)pdu.EsmClass);
+                    return;
+            }
+            //A delivery receipt
             {
                 // Extract receipted message id
                 message.ReceiptedMessageId = pdu.GetOptionalParamString(Tag.receipted_message_id);
@@ -680,6 +748,28 @@ namespace JamaaTech.Smpp.Net.Client
                 message.UserMessageReference = pdu.GetOptionalParamString(Tag.user_message_reference);
                 RaiseMessageDeliveredEvent(message);
             }
+        }
+
+        /// <summary>How a received <c>deliver_sm</c> or <c>data_sm</c> is handled, decided by its <c>esm_class</c>.</summary>
+        public enum DeliveryKind
+        {
+            /// <summary>A message from a subscriber: raises <see cref="MessageReceived"/>.</summary>
+            MobileOriginated,
+            /// <summary>An SMSC delivery receipt: raises <see cref="MessageDelivered"/>.</summary>
+            DeliveryReceipt,
+            /// <summary>Any other message type (acknowledgements, intermediate notifications): logged, not raised.</summary>
+            Unclassified
+        }
+
+        /// <summary>
+        /// Classifies a received PDU by its <c>esm_class</c>. Bits 2-5 hold the message type (SMPP v3.4 §5.2.12);
+        /// the messaging-mode bits (0-1) and the UDHI and reply-path bits (6-7) don't change it.
+        /// </summary>
+        public static DeliveryKind ClassifyDelivery(EsmClass esmClass)
+        {
+            if ((((byte)esmClass) | 0xc3) == 0xc3) return DeliveryKind.MobileOriginated;
+            if ((esmClass & EsmClass.DeliveryReceipt) == EsmClass.DeliveryReceipt) return DeliveryKind.DeliveryReceipt;
+            return DeliveryKind.Unclassified;
         }
 
         private void SessionClosedEventHandler(object sender, SmppSessionClosedEventArgs e)
@@ -694,6 +784,8 @@ namespace JamaaTech.Smpp.Net.Client
 
         private void StartTimer()
         {
+            // Only a started client reconnects on its own; a shut-down one must not re-arm.
+            if (!vStarted) { return; }
             vTimer.Change(vAutoReconnectDelay, vAutoReconnectDelay);
         }
 
@@ -704,18 +796,20 @@ namespace JamaaTech.Smpp.Net.Client
 
         void AutoReconnectTimerEventHandler(object state)
         {
+            // Read before checking Started, so a shutdown that lands after the check is still detected.
+            var shutdownGeneration = Volatile.Read(ref vShutdownGeneration);
             //Do not reconnect if AutoReconnectDalay < 0 or if SmppClient is shutdown
-            if (AutoReconnectDelay <= 0 || !Started) { return; }
+            if (AutoReconnectDelay <= 0 || !Started) { StopTimer(); return; }
             //Stop the timer from raising subsequent events before
             //the current thread exists
             StopTimer();
 
             int timeOut = 0;
             timeOut = vTimeOut;
-            try { Open(timeOut); }
+            try { Open(timeOut, shutdownGeneration); }
             catch (Exception) {/*Do nothing*/}
 
-            if (vState == SmppConnectionState.Closed)
+            if (vState == SmppConnectionState.Closed && Started)
             { StartTimer(); }
             else
             { StopTimer(); }

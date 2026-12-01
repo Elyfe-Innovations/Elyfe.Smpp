@@ -158,7 +158,9 @@ namespace JamaaTech.Smpp.Net.Lib
                     try { iBuffer.Append(ReadBodyBytes((int)header.CommandLength - 16)); }
                     catch (TcpIpException tcpIp_ex_3) { HandleException(tcpIp_ex_3); }
                 }
-                Logger.LogWarning("200011:Invalid PDU command type: {Header}", iBuffer.DumpString());
+                Logger.LogWarning("200011:Invalid PDU command type: 0x{CommandId:X8} ({CommandLength} bytes)",
+                    (uint)header.CommandType, header.CommandLength);
+                if (Logger.IsEnabled(LogLevel.Debug)) Logger.LogDebug("200011:Invalid PDU: {Pdu}", iBuffer.DumpString());
                 if (vTraceSwitch.TraceWarning)
                 {
                     Trace.WriteLine(string.Format(
@@ -188,7 +190,9 @@ namespace JamaaTech.Smpp.Net.Lib
                 pBuffer.Append(headerBytes);
                 pBuffer.Append(bodyBytes);
                 RaisePduErrorEvent(pdu_ex, pBuffer.ToBytes(), header, pdu);
-                Logger.LogWarning(pdu_ex, "200013:Malformed PDU body received: {Body}", pBuffer.DumpString());
+                Logger.LogWarning(pdu_ex, "200013:Malformed PDU body received: {CommandType} ({CommandLength} bytes)",
+                    header.CommandType, header.CommandLength);
+                if (Logger.IsEnabled(LogLevel.Debug)) Logger.LogDebug("200013:Malformed PDU: {Pdu}", pBuffer.DumpString());
                 if (vTraceSwitch.TraceWarning)
                 {
                     Trace.WriteLine(string.Format(

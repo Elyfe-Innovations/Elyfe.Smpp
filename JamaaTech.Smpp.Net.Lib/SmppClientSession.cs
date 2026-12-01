@@ -190,7 +190,10 @@ namespace JamaaTech.Smpp.Net.Lib
             catch (Exception ex)
             {
                 ByteBuffer buffer = new ByteBuffer(pdu.GetBytes());
-                Logger.LogError(ex, "200022:PDU send operation failed - {Pdu}", buffer.DumpString());
+                // A submit_sm body holds the recipient and the text (OTP codes): never log it above Debug.
+                Logger.LogError(ex, "200022:PDU send operation failed - {CommandType} sequence {SequenceNumber} ({Length} bytes)",
+                    pdu.Header.CommandType, pdu.Header.SequenceNumber, buffer.Length);
+                if (Logger.IsEnabled(LogLevel.Debug)) Logger.LogDebug("200022:Unsent PDU: {Pdu}", buffer.DumpString());
                 if (vTraceSwitch.TraceInfo)
                 {
                     Trace.WriteLine(string.Format(
@@ -212,7 +215,10 @@ namespace JamaaTech.Smpp.Net.Lib
             catch (Exception ex)
             {
                 ByteBuffer buffer = new ByteBuffer(pdu.GetBytes());
-                Logger.LogError(ex, "200022:PDU send operation failed - {Pdu}", buffer.DumpString());
+                // A submit_sm body holds the recipient and the text (OTP codes): never log it above Debug.
+                Logger.LogError(ex, "200022:PDU send operation failed - {CommandType} sequence {SequenceNumber} ({Length} bytes)",
+                    pdu.Header.CommandType, pdu.Header.SequenceNumber, buffer.Length);
+                if (Logger.IsEnabled(LogLevel.Debug)) Logger.LogDebug("200022:Unsent PDU: {Pdu}", buffer.DumpString());
                 if (vTraceSwitch.TraceInfo)
                 {
                     Trace.WriteLine(string.Format(
