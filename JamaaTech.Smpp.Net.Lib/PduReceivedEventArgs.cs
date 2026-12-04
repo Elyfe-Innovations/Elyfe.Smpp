@@ -46,5 +46,12 @@ public class PduReceivedEventArgs : EventArgs
     set => vResponse = value;
   }
 
+  /// <summary>
+  /// A response to send when it completes, instead of <see cref="Response"/>. The session sends it from a
+  /// continuation, so no thread waits for it. A faulted task, or a null result, is answered with
+  /// <c>ESME_RX_T_APPN</c> so the peer can redeliver the request.
+  /// </summary>
+  public Task<ResponsePDU> DeferredResponse { get; set; }
+
   #endregion
 }

@@ -218,7 +218,12 @@ public event EventHandler<MessageEventArgs> MessageReceived;
 |---|---|
 | `200025` | No `MessageReceived` handler is attached; rejected for redelivery |
 | `200028` | Deferred processing did not finish within `MessageAcknowledgementTimeout`; rejected for redelivery |
-| `200029` | Deferred processing failed; rejected for redelivery (exception type only, never the message) |
+| `200029` | Processing failed or a handler threw; rejected for redelivery (exception type only, never the message) |
+| `200030` | A deferred response task faulted (session level); answered with `ESME_RX_T_APPN` |
+
+The client does not block a thread while deferred work runs: the session sends the response from a
+continuation when the work completes. Call `DeferAcknowledgement` before the handler returns; a later call
+throws `InvalidOperationException`.
 
 #### MessageDelivered
 ```csharp

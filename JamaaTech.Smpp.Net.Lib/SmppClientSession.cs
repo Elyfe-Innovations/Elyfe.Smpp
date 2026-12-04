@@ -465,7 +465,13 @@ namespace JamaaTech.Smpp.Net.Lib
                 EndSession(SmppSessionCloseReason.UnbindRequested, null);
                 return;
             }
-            resp = RaisePduReceivedEvent(pdu);
+            var received = RaisePduReceivedEvent(pdu);
+            if (received?.DeferredResponse != null)
+            {
+                _ = SendDeferredResponseAsync(pdu, received.DeferredResponse);
+                return;
+            }
+            resp = received?.Response;
             if (resp == null)
             {
                 if (pdu.HasResponse)
@@ -513,7 +519,25 @@ namespace JamaaTech.Smpp.Net.Lib
             catch {/*silent catch*/}
         }
 
-        private ResponsePDU RaisePduReceivedEvent(RequestPDU pdu)
+        private async Task SendDeferredResponseAsync(RequestPDU request, Task<ResponsePDU> deferred)
+        {
+            ResponsePDU resp = null;
+            try { resp = await deferred.ConfigureAwait(false); }
+            catch (Exception ex)
+            {
+                Logger.LogWarning("200030:Deferred {CommandType} response failed with {ExceptionType}; answered with ESME_RX_T_APPN",
+                    request.Header.CommandType, ex.GetType().Name);
+            }
+            if (resp == null)
+            {
+                resp = request.CreateDefaultResponse();
+                resp.Header.ErrorCode = SmppErrorCode.ESME_RX_T_APPN;
+            }
+            try { SendPduBase(resp); }
+            catch {/*Silent catch: the session ended while the response was pending*/}
+        }
+
+        private PduReceivedEventArgs RaisePduReceivedEvent(RequestPDU pdu)
         {
             /*
              * PduReceived event is not raised asynchronously as this method is 
@@ -523,7 +547,7 @@ namespace JamaaTech.Smpp.Net.Lib
             if (handlers == null) { return null; }
             PduReceivedEventArgs e = new PduReceivedEventArgs(pdu);
             handlers(this, e);
-            return e.Response;
+            return e;
         }
 
         private void RaiseSessionClosedEvent(SmppSessionCloseReason reason, Exception exception)

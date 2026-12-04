@@ -29,6 +29,7 @@ namespace JamaaTech.Smpp.Net.Client
         #region Variables
         private ShortMessage vShortMessage;
         private List<Task> vAcknowledgements;
+        private bool vAcknowledgementClosed;
         private readonly object vSyncRoot = new object();
         #endregion
 
@@ -62,20 +63,29 @@ namespace JamaaTech.Smpp.Net.Client
         /// <see cref="SmppClient.MessageAcknowledgementTimeout"/>.
         /// </summary>
         /// <param name="processing">The work that must succeed before the message is acknowledged.</param>
+        /// <exception cref="InvalidOperationException">The handlers have returned and the response is decided.</exception>
         public void DeferAcknowledgement(Task processing)
         {
             if (processing == null) { throw new ArgumentNullException(nameof(processing)); }
             lock (vSyncRoot)
             {
+                // Too late, for example after an await in an async void handler: the message would be
+                // acknowledged without waiting, which is the loss this method exists to prevent.
+                if (vAcknowledgementClosed)
+                { throw new InvalidOperationException("Defer the acknowledgement before the MessageReceived handler returns."); }
                 (vAcknowledgements ??= new List<Task>()).Add(processing);
             }
         }
 
-        /// <summary>The work the acknowledgement waits for, or <see langword="null"/> when nothing deferred it.</summary>
-        internal Task GetDeferredAcknowledgement()
+        /// <summary>
+        /// Ends deferral and returns the work the acknowledgement waits for, or <see langword="null"/> when
+        /// nothing deferred it.
+        /// </summary>
+        internal Task CloseDeferredAcknowledgement()
         {
             lock (vSyncRoot)
             {
+                vAcknowledgementClosed = true;
                 return vAcknowledgements == null ? null : Task.WhenAll(vAcknowledgements);
             }
         }

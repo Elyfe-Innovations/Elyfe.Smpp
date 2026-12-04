@@ -743,12 +743,17 @@ namespace JamaaTech.Smpp.Net.Client
                         return;
                     }
                     var received = new MessageEventArgs(message);
-                    receivedHandlers(this, received);
-                    if (!AwaitDeferredAcknowledgement(received, pdu.Header.CommandType))
+                    try { receivedHandlers(this, received); }
+                    catch (Exception ex)
                     {
-                        e.Response = pdu.CreateDefaultResponse();
-                        e.Response.Header.ErrorCode = SmppErrorCode.ESME_RX_T_APPN;
+                        // Unanswered, the SMSC would only time out; a temporary error makes it redeliver now.
+                        received.CloseDeferredAcknowledgement();
+                        LogRejectedMessage(pdu.Header.CommandType, ex);
+                        e.Response = RejectForRedelivery(pdu);
+                        return;
                     }
+                    var deferred = received.CloseDeferredAcknowledgement();
+                    if (deferred != null) { e.DeferredResponse = AcknowledgeWhenProcessedAsync(pdu, deferred); }
                     return;
                 case DeliveryKind.Unclassified:
                     // Acknowledged (the default response) but neither a message nor a receipt, so nothing
@@ -773,34 +778,43 @@ namespace JamaaTech.Smpp.Net.Client
         }
 
         /// <summary>
-        /// Waits for the work a <see cref="MessageReceived"/> handler deferred. False means the message must be
-        /// rejected with a temporary error so the SMSC redelivers it. This blocks the thread-pool thread that
-        /// processes the PDU: the response is sent when this handler returns. Responses to the client's own
-        /// requests are read on the parser thread, so keep-alives are not held up.
+        /// The response to a message whose acknowledgement a <see cref="MessageReceived"/> handler deferred:
+        /// <c>ESME_ROK</c> once the work succeeds, otherwise <c>ESME_RX_T_APPN</c> so the SMSC redelivers it.
+        /// Nothing blocks while the work runs: the session sends the response when this task completes.
         /// </summary>
-        private bool AwaitDeferredAcknowledgement(MessageEventArgs received, CommandType commandType)
+        private async Task<ResponsePDU> AcknowledgeWhenProcessedAsync(SingleDestinationPDU pdu, Task processing)
         {
-            var deferred = received.GetDeferredAcknowledgement();
-            if (deferred == null) { return true; }
             var timeout = vMessageAcknowledgementTimeout;
-            try
+            using (var expiry = new CancellationTokenSource())
             {
-                if (deferred.Wait(timeout)) { return true; }
-                // The work carries on and may still succeed, so a redelivery can be processed twice.
-                _logger.LogWarning(
-                    "200028:SMPP {CommandType} mobile-originated message was not processed within {Timeout} ms; rejected with ESME_RX_T_APPN so the SMSC can redeliver it",
-                    commandType, timeout);
-                return false;
+                var first = await Task.WhenAny(processing, Task.Delay(timeout, expiry.Token)).ConfigureAwait(false);
+                expiry.Cancel();
+                if (first != processing)
+                {
+                    // The work carries on and may still succeed, so a redelivery can be processed twice.
+                    _logger.LogWarning(
+                        "200028:SMPP {CommandType} mobile-originated message was not processed within {Timeout} ms; rejected with ESME_RX_T_APPN so the SMSC can redeliver it",
+                        pdu.Header.CommandType, timeout);
+                    return RejectForRedelivery(pdu);
+                }
             }
-            catch (Exception ex)
-            {
-                // The type only: the receiver's exception may describe the subscriber's message.
-                var failure = ex is AggregateException aggregate ? aggregate.Flatten().InnerException ?? ex : ex;
-                _logger.LogWarning(
-                    "200029:SMPP {CommandType} mobile-originated message processing failed with {ExceptionType}; rejected with ESME_RX_T_APPN so the SMSC can redeliver it",
-                    commandType, failure.GetType().Name);
-                return false;
-            }
+            if (processing.IsCompletedSuccessfully) { return pdu.CreateDefaultResponse(); }
+            LogRejectedMessage(pdu.Header.CommandType,
+                processing.Exception?.Flatten().InnerException ?? new TaskCanceledException(processing));
+            return RejectForRedelivery(pdu);
+        }
+
+        private void LogRejectedMessage(CommandType commandType, Exception failure) =>
+            // The type only: the receiver's exception may describe the subscriber's message.
+            _logger.LogWarning(
+                "200029:SMPP {CommandType} mobile-originated message processing failed with {ExceptionType}; rejected with ESME_RX_T_APPN so the SMSC can redeliver it",
+                commandType, failure.GetType().Name);
+
+        private static ResponsePDU RejectForRedelivery(SingleDestinationPDU pdu)
+        {
+            var response = pdu.CreateDefaultResponse();
+            response.Header.ErrorCode = SmppErrorCode.ESME_RX_T_APPN;
+            return response;
         }
 
         /// <summary>How a received <c>deliver_sm</c> or <c>data_sm</c> is handled, decided by its <c>esm_class</c>.</summary>
