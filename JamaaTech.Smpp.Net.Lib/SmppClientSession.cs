@@ -519,17 +519,19 @@ namespace JamaaTech.Smpp.Net.Lib
              * PduReceived event is not raised asynchronously as this method is 
              * being called asynchronously by a worker thread from the thread pool.
              */
-            if (PduReceived == null) { return null; }
+            var handlers = PduReceived;
+            if (handlers == null) { return null; }
             PduReceivedEventArgs e = new PduReceivedEventArgs(pdu);
-            PduReceived(this, e);
+            handlers(this, e);
             return e.Response;
         }
 
         private void RaiseSessionClosedEvent(SmppSessionCloseReason reason, Exception exception)
         {
-            if (SessionClosed == null) { return; }
+            var handlers = SessionClosed;
+            if (handlers == null) { return; }
             SmppSessionClosedEventArgs e = new SmppSessionClosedEventArgs(reason, exception);
-            foreach (EventHandler<SmppSessionClosedEventArgs> del in SessionClosed.GetInvocationList())
+            foreach (EventHandler<SmppSessionClosedEventArgs> del in handlers.GetInvocationList())
             {
                 Task.Run(() =>
                 {

@@ -138,9 +138,10 @@ protected override void RunNow()
         catch (TcpIpException) { /*Silent catch*/ }
         catch (Exception ex)
         {
-            // Log and rethrow unexpected exceptions
-            _Log.ErrorFormat("200015:Unanticipated stream parser exception: {0}", ex, ex.Message);
-            throw;
+            // Log, then end the session: nothing reads the connection once this loop exits
+            Logger.LogError(ex, "200015:Unanticipated stream parser exception");
+            HandleException(ex);
+            return;
         }
     }
 }

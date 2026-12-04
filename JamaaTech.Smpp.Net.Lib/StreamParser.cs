@@ -116,7 +116,10 @@ namespace JamaaTech.Smpp.Net.Lib
                         Trace.WriteLine(string.Format(
                             "200015:Unanticipated stream parser exception:{0};", ex));
                     }
-                    throw;
+                    // Nothing reads this connection once the loop exits. Report it so the session ends
+                    // and the client reconnects, instead of staying bound while the SMSC's messages queue.
+                    HandleException(ex);
+                    return;
                 }
             }
         }
@@ -240,9 +243,11 @@ namespace JamaaTech.Smpp.Net.Lib
 
         private void RaisePduErrorEvent(PDUException exception, byte[] byteDump, PDUHeader header, PDU pdu)
         {
-            if (PDUError == null) { return; }
+            // Read the event once: a session tearing down unsubscribes concurrently.
+            var handlers = PDUError;
+            if (handlers == null) { return; }
             PDUErrorEventArgs e = new PDUErrorEventArgs(exception, byteDump, header, pdu);
-            foreach (EventHandler<PDUErrorEventArgs> del in PDUError.GetInvocationList())
+            foreach (EventHandler<PDUErrorEventArgs> del in handlers.GetInvocationList())
             {
                 Task.Run(() =>
                 {
@@ -260,9 +265,12 @@ namespace JamaaTech.Smpp.Net.Lib
 
         private void RaiseParserExceptionEvent(Exception exception)
         {
-            if (ParserException == null) { return; }
+            // Read the event once: a session tearing down unsubscribes between a null check and a
+            // second read, which threw NullReferenceException and killed the reader (Platform#1361).
+            var handlers = ParserException;
+            if (handlers == null) { return; }
             ParserExceptionEventArgs e = new ParserExceptionEventArgs(exception);
-            foreach (EventHandler<ParserExceptionEventArgs> del in ParserException.GetInvocationList())
+            foreach (EventHandler<ParserExceptionEventArgs> del in handlers.GetInvocationList())
             {
                 Task.Run(() =>
                 {

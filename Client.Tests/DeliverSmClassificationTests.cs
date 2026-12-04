@@ -138,6 +138,75 @@ public class DeliverSmClassificationTests
     }
 
     [Fact]
+    public async Task A_deferred_subscriber_message_is_acknowledged_only_after_its_processing_succeeds()
+    {
+        var processing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var harness = await Harness.StartAsync(onReceived: (_, e) => e.DeferAcknowledgement(processing.Task));
+
+        var push = harness.Smsc.PushAsync(CommandType.DeliverSm, EsmClass.Default, CodeText);
+
+        // The SMSC must not hear back while the message is still being recorded.
+        Assert.NotSame(push, await Task.WhenAny(push, Task.Delay(300)));
+        processing.SetResult();
+        var response = await push;
+        Assert.Equal(SmppErrorCode.ESME_ROK, response.Header.ErrorCode);
+    }
+
+    [Fact]
+    public async Task A_deferred_subscriber_message_whose_processing_fails_is_rejected_for_redelivery()
+    {
+        await using var harness = await Harness.StartAsync(onReceived: (_, e) =>
+            e.DeferAcknowledgement(Task.FromException(new InvalidOperationException($"route failed for {Subscriber}"))));
+
+        var response = await harness.Smsc.PushAsync(CommandType.DeliverSm, EsmClass.Default, CodeText);
+
+        Assert.Equal(SmppErrorCode.ESME_RX_T_APPN, response.Header.ErrorCode);
+        var warning = await harness.WaitForLogAsync(entry => entry.Message.StartsWith("200029:"));
+        Assert.Equal(LogLevel.Warning, warning.Level);
+        Assert.Contains(nameof(InvalidOperationException), warning.Message);
+        harness.AssertNoLogAboveDebugContains(Subscriber, CodeText);
+    }
+
+    [Fact]
+    public async Task A_deferred_subscriber_message_that_outlives_the_timeout_is_rejected_for_redelivery()
+    {
+        var never = new TaskCompletionSource();
+        await using var harness = await Harness.StartAsync(
+            onReceived: (_, e) => e.DeferAcknowledgement(never.Task), acknowledgementTimeout: 200);
+
+        var response = await harness.Smsc.PushAsync(CommandType.DeliverSm, EsmClass.Default, CodeText);
+
+        Assert.Equal(SmppErrorCode.ESME_RX_T_APPN, response.Header.ErrorCode);
+        var warning = await harness.WaitForLogAsync(entry => entry.Message.StartsWith("200028:"));
+        Assert.Equal(LogLevel.Warning, warning.Level);
+        harness.AssertNoLogAboveDebugContains(Subscriber, CodeText);
+    }
+
+    [Fact]
+    public async Task A_subscriber_message_without_a_deferral_is_acknowledged_when_the_handler_returns()
+    {
+        await using var harness = await Harness.StartAsync(onReceived: (_, _) => { });
+
+        var response = await harness.Smsc.PushAsync(CommandType.DeliverSm, EsmClass.Default, CodeText);
+
+        Assert.Equal(SmppErrorCode.ESME_ROK, response.Header.ErrorCode);
+    }
+
+    [Fact]
+    public async Task A_reader_failure_ends_the_session_instead_of_leaving_it_bound_and_unread()
+    {
+        // A command_length below the 16-byte header makes the reader fail outside its TCP and PDU error
+        // handling. The reader used to exit and leave the bind open with nobody reading the SMSC's messages
+        // until a keep-alive timed out (Platform#1361).
+        await using var harness = await Harness.StartAsync();
+
+        await harness.Smsc.WriteRawAsync([0, 0, 0, 8, 0, 0, 0, 0x15, 0, 0, 0, 0, 0, 0, 0, 1]);
+
+        Assert.True(await harness.Smsc.Ended.WaitAsync(TimeSpan.FromSeconds(4)).ContinueWith(t => t.IsCompletedSuccessfully),
+            "The session stayed bound after its reader failed.");
+    }
+
+    [Fact]
     public async Task A_client_shut_down_while_binding_closes_the_session_it_opens()
     {
         // The SMS connector replaced a just-started client before its first bind finished. The old client
@@ -233,7 +302,8 @@ public class DeliverSmClassificationTests
     {
         private readonly SmppClient _client;
 
-        private Harness(SmppClient client, FakeSmsc smsc, CapturingLoggerFactory logs, bool subscribe)
+        private Harness(SmppClient client, FakeSmsc smsc, CapturingLoggerFactory logs, bool subscribe,
+            EventHandler<MessageEventArgs>? onReceived)
         {
             _client = client;
             Smsc = smsc;
@@ -241,6 +311,8 @@ public class DeliverSmClassificationTests
             if (!subscribe)
                 return;
             client.MessageReceived += (_, e) => Received.Enqueue((TextMessage)e.ShortMessage);
+            if (onReceived is not null)
+                client.MessageReceived += onReceived;
             client.MessageDelivered += (_, e) => Delivered.Enqueue((TextMessage)e.ShortMessage);
         }
 
@@ -249,13 +321,15 @@ public class DeliverSmClassificationTests
         public ConcurrentQueue<TextMessage> Received { get; } = new();
         public ConcurrentQueue<TextMessage> Delivered { get; } = new();
 
-        public static async Task<Harness> StartAsync(bool subscribe = true)
+        public static async Task<Harness> StartAsync(bool subscribe = true,
+            EventHandler<MessageEventArgs>? onReceived = null, int acknowledgementTimeout = 10000)
         {
             var smsc = new FakeSmsc();
             var logs = new CapturingLoggerFactory();
             var client = new SmppClient(logs)
             {
                 AutoReconnectDelay = 0,
+                MessageAcknowledgementTimeout = acknowledgementTimeout,
                 Properties =
                 {
                     Host = "127.0.0.1",
@@ -268,7 +342,7 @@ public class DeliverSmClassificationTests
                     DefaultEncoding = DataCoding.SMSCDefault
                 }
             };
-            var harness = new Harness(client, smsc, logs, subscribe);
+            var harness = new Harness(client, smsc, logs, subscribe, onReceived);
             var bound = smsc.AcceptBindAsync();
             await Task.Run(() => client.ForceConnect(5000));
             await bound;
@@ -332,6 +406,13 @@ public class DeliverSmClassificationTests
         public FakeSmsc() => _listener.Start();
 
         public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
+
+        /// <summary>Completes when the client unbinds or drops the connection after the bind.</summary>
+        public Task Ended => _ended.Task;
+
+        private readonly TaskCompletionSource _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task WriteRawAsync(byte[] bytes) => await _stream!.WriteAsync(bytes, _stop.Token);
 
         public async Task AcceptBindAsync()
         {
@@ -419,6 +500,8 @@ public class DeliverSmClassificationTests
                 while (!_stop.IsCancellationRequested)
                 {
                     var pdu = await ReadAsync(_stop.Token);
+                    if (pdu.Header.CommandType == CommandType.UnBind)
+                        _ended.TrySetResult();
                     if (pdu.Header.CommandType == CommandType.EnquireLink)
                         await WriteAsync(((RequestPDU)pdu).CreateDefaultResponse());
                     else if (_pending.TryRemove(pdu.Header.SequenceNumber, out var waiter))
@@ -428,8 +511,9 @@ public class DeliverSmClassificationTests
             catch (Exception) when (_stop.IsCancellationRequested)
             {
             }
-            catch (IOException)
+            catch (Exception exception) when (exception is IOException or EndOfStreamException)
             {
+                _ended.TrySetResult();
             }
         }
 

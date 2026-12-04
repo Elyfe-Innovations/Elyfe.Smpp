@@ -209,6 +209,16 @@ public event EventHandler<MessageEventArgs> MessageReceived;
 **Purpose**: Raised when an SMS message is received from the SMSC
 **Event Args**: `MessageEventArgs`
 - `Message`: The received `ShortMessage` object
+- `DeferAcknowledgement(Task)`: holds back the `deliver_sm_resp` until the task completes. The message is
+  acknowledged with `ESME_ROK` when the task succeeds, and rejected with `ESME_RX_T_APPN` (so the SMSC
+  redelivers it) when the task fails or outlives `MessageAcknowledgementTimeout` (default 10000 ms).
+  Without a deferral, the message is acknowledged as soon as the handlers return.
+
+| Log code | Meaning |
+|---|---|
+| `200025` | No `MessageReceived` handler is attached; rejected for redelivery |
+| `200028` | Deferred processing did not finish within `MessageAcknowledgementTimeout`; rejected for redelivery |
+| `200029` | Deferred processing failed; rejected for redelivery (exception type only, never the message) |
 
 #### MessageDelivered
 ```csharp

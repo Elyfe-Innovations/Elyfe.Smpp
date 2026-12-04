@@ -44,6 +44,7 @@ namespace JamaaTech.Smpp.Net.Client
         private int vAutoReconnectDelay;
         private string vName;
         private int vKeepAliveInterval;
+        private int vMessageAcknowledgementTimeout;
         private SendMessageCallBack vSendMessageCallBack;
         private volatile bool vStarted;
         // Bumped by Shutdown. A connect that began before a shutdown closes the session it opens,
@@ -119,6 +120,7 @@ namespace JamaaTech.Smpp.Net.Client
             vName = "";
             vState = SmppConnectionState.Closed;
             vKeepAliveInterval = 30000;
+            vMessageAcknowledgementTimeout = 10000;
             //--
             vSendMessageCallBack += SendMessage;
         }
@@ -133,6 +135,21 @@ namespace JamaaTech.Smpp.Net.Client
         {
             get { return vAutoReconnectDelay; }
             set { vAutoReconnectDelay = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the time in milliseconds a received message waits for work deferred with
+        /// <see cref="MessageEventArgs.DeferAcknowledgement"/> before it is rejected for redelivery.
+        /// Keep it below the SMSC's response timer. Defaults to 10000.
+        /// </summary>
+        public int MessageAcknowledgementTimeout
+        {
+            get { return vMessageAcknowledgementTimeout; }
+            set
+            {
+                if (value <= 0) { throw new ArgumentOutOfRangeException(nameof(value), "The acknowledgement timeout must be positive."); }
+                vMessageAcknowledgementTimeout = value;
+            }
         }
 
         /// <summary>
@@ -612,40 +629,37 @@ namespace JamaaTech.Smpp.Net.Client
             RaiseConnectionStateChangeEvent(newState, oldState);
         }
 
-        private void RaiseMessageReceivedEvent(ShortMessage message)
-        {
-            if (MessageReceived != null) { MessageReceived(this, new MessageEventArgs(message)); }
-        }
-
         private void RaiseMessageDeliveredEvent(ShortMessage message)
         {
-            if (MessageDelivered != null) { MessageDelivered(this, new MessageEventArgs(message)); }
+            MessageDelivered?.Invoke(this, new MessageEventArgs(message));
         }
 
         private void RaiseMessageSentEvent(ShortMessage message)
         {
-            if (MessageSent != null) { MessageSent(this, new MessageEventArgs(message)); }
+            MessageSent?.Invoke(this, new MessageEventArgs(message));
         }
 
         private void RaiseMessagePduSentEvent(ShortMessage message, SendSmPDU pdu)
         {
-            if (MessagePduSent != null) { MessagePduSent(this, new MessagePduEventArgs(message, pdu)); }
+            MessagePduSent?.Invoke(this, new MessagePduEventArgs(message, pdu));
         }
 
         private void RaiseConnectionStateChangeEvent(SmppConnectionState newState, SmppConnectionState oldState)
         {
-            if (ConnectionStateChanged == null) { return; }
+            var handlers = ConnectionStateChanged;
+            if (handlers == null) { return; }
             ConnectionStateChangedEventArgs e = new ConnectionStateChangedEventArgs(newState, oldState, vAutoReconnectDelay);
-            ConnectionStateChanged(this, e);
+            handlers(this, e);
             if (e.ReconnectInteval < 5000) { e.ReconnectInteval = 5000; }
             Interlocked.Exchange(ref vAutoReconnectDelay, e.ReconnectInteval);
         }
 
         private void RaiseStateChangedEvent(bool started)
         {
-            if (StateChanged == null) { return; }
+            var handlers = StateChanged;
+            if (handlers == null) { return; }
             StateChangedEventArgs e = new StateChangedEventArgs(started);
-            StateChanged(this, e);
+            handlers(this, e);
         }
 
         private void PduReceivedEventHander(object sender, PduReceivedEventArgs e)
@@ -715,7 +729,9 @@ namespace JamaaTech.Smpp.Net.Client
             switch (ClassifyDelivery(pdu.EsmClass))
             {
                 case DeliveryKind.MobileOriginated:
-                    if (MessageReceived == null)
+                    // Read the event once: the connector detaches its handlers when it replaces a client.
+                    var receivedHandlers = MessageReceived;
+                    if (receivedHandlers == null)
                     {
                         // Nobody can process it. A temporary error lets the SMSC redeliver it, where an
                         // acknowledgement would lose it.
@@ -726,7 +742,13 @@ namespace JamaaTech.Smpp.Net.Client
                         e.Response.Header.ErrorCode = SmppErrorCode.ESME_RX_T_APPN;
                         return;
                     }
-                    RaiseMessageReceivedEvent(message);
+                    var received = new MessageEventArgs(message);
+                    receivedHandlers(this, received);
+                    if (!AwaitDeferredAcknowledgement(received, pdu.Header.CommandType))
+                    {
+                        e.Response = pdu.CreateDefaultResponse();
+                        e.Response.Header.ErrorCode = SmppErrorCode.ESME_RX_T_APPN;
+                    }
                     return;
                 case DeliveryKind.Unclassified:
                     // Acknowledged (the default response) but neither a message nor a receipt, so nothing
@@ -747,6 +769,37 @@ namespace JamaaTech.Smpp.Net.Client
                 // Extract user message reference
                 message.UserMessageReference = pdu.GetOptionalParamString(Tag.user_message_reference);
                 RaiseMessageDeliveredEvent(message);
+            }
+        }
+
+        /// <summary>
+        /// Waits for the work a <see cref="MessageReceived"/> handler deferred. False means the message must be
+        /// rejected with a temporary error so the SMSC redelivers it. This blocks the thread-pool thread that
+        /// processes the PDU: the response is sent when this handler returns. Responses to the client's own
+        /// requests are read on the parser thread, so keep-alives are not held up.
+        /// </summary>
+        private bool AwaitDeferredAcknowledgement(MessageEventArgs received, CommandType commandType)
+        {
+            var deferred = received.GetDeferredAcknowledgement();
+            if (deferred == null) { return true; }
+            var timeout = vMessageAcknowledgementTimeout;
+            try
+            {
+                if (deferred.Wait(timeout)) { return true; }
+                // The work carries on and may still succeed, so a redelivery can be processed twice.
+                _logger.LogWarning(
+                    "200028:SMPP {CommandType} mobile-originated message was not processed within {Timeout} ms; rejected with ESME_RX_T_APPN so the SMSC can redeliver it",
+                    commandType, timeout);
+                return false;
+            }
+            catch (Exception ex)
+            {
+                // The type only: the receiver's exception may describe the subscriber's message.
+                var failure = ex is AggregateException aggregate ? aggregate.Flatten().InnerException ?? ex : ex;
+                _logger.LogWarning(
+                    "200029:SMPP {CommandType} mobile-originated message processing failed with {ExceptionType}; rejected with ESME_RX_T_APPN so the SMSC can redeliver it",
+                    commandType, failure.GetType().Name);
+                return false;
             }
         }
 

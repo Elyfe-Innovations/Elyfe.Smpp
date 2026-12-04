@@ -16,6 +16,8 @@
 
 using JamaaTech.Smpp.Net.Lib.Protocol;
 using System;
+using System.Collections.Generic;
+using System.Threading.Tasks;
 
 namespace JamaaTech.Smpp.Net.Client
 {
@@ -26,6 +28,8 @@ namespace JamaaTech.Smpp.Net.Client
     {
         #region Variables
         private ShortMessage vShortMessage;
+        private List<Task> vAcknowledgements;
+        private readonly object vSyncRoot = new object();
         #endregion
 
         #region Constructors
@@ -46,6 +50,34 @@ namespace JamaaTech.Smpp.Net.Client
         public ShortMessage ShortMessage
         {
             get { return vShortMessage; }
+        }
+        #endregion
+
+        #region Methods
+        /// <summary>
+        /// Holds back the SMSC's acknowledgement of a received message until <paramref name="processing"/>
+        /// completes. Call it from a <see cref="SmppClient.MessageReceived"/> handler, before the handler returns.
+        /// The message is acknowledged when every deferred task succeeds. It is rejected with a temporary
+        /// error (<c>ESME_RX_T_APPN</c>), so the SMSC redelivers it, when a task fails or does not finish within
+        /// <see cref="SmppClient.MessageAcknowledgementTimeout"/>.
+        /// </summary>
+        /// <param name="processing">The work that must succeed before the message is acknowledged.</param>
+        public void DeferAcknowledgement(Task processing)
+        {
+            if (processing == null) { throw new ArgumentNullException(nameof(processing)); }
+            lock (vSyncRoot)
+            {
+                (vAcknowledgements ??= new List<Task>()).Add(processing);
+            }
+        }
+
+        /// <summary>The work the acknowledgement waits for, or <see langword="null"/> when nothing deferred it.</summary>
+        internal Task GetDeferredAcknowledgement()
+        {
+            lock (vSyncRoot)
+            {
+                return vAcknowledgements == null ? null : Task.WhenAll(vAcknowledgements);
+            }
         }
         #endregion
     }
