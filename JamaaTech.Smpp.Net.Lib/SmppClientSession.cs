@@ -38,6 +38,9 @@ namespace JamaaTech.Smpp.Net.Lib
         private TcpIpSession vTcpIpSession;
         private object vSyncRoot;
         private bool vIsAlive;
+        // Set when the session is ended before it is alive (the reader or the connection failed while
+        // binding), so the bind fails instead of reporting a session that nothing reads.
+        private Exception vEndedWhileBinding;
         private SmppSessionState vState;
         private int vDefaultResponseTimeout;
 
@@ -303,7 +306,12 @@ namespace JamaaTech.Smpp.Net.Lib
         {
             lock (vSyncRoot)
             {
-                if (!vIsAlive) { return; }
+                if (!vIsAlive)
+                {
+                    vEndedWhileBinding ??= exception ?? new SmppException(SmppErrorCode.ESME_RBINDFAIL,
+                        "The session ended while binding: " + reason);
+                    return;
+                }
                 vIsAlive = false;
                 ChangeState(SmppSessionState.Closed);
             }
@@ -394,20 +402,22 @@ namespace JamaaTech.Smpp.Net.Lib
             vPassword = bindInfo.Password;
             vAddressTon = bindInfo.AddressTon;
             vAddressNpi = bindInfo.AddressNpi;
-            //Start timer
-            vTimer.Start();
-            vIsAlive = true;
-            switch (bindReq.Header.CommandType)
+            var boundState = bindReq.Header.CommandType switch
             {
-                case CommandType.BindTransceiver:
-                    ChangeState(SmppSessionState.Transceiver);
-                    break;
-                case CommandType.BindReceiver:
-                    ChangeState(SmppSessionState.Receiver);
-                    break;
-                case CommandType.BindTransmitter:
-                    ChangeState(SmppSessionState.Transmitter);
-                    break;
+                CommandType.BindTransceiver => SmppSessionState.Transceiver,
+                CommandType.BindReceiver => SmppSessionState.Receiver,
+                CommandType.BindTransmitter => SmppSessionState.Transmitter,
+                _ => vState
+            };
+            lock (vSyncRoot)
+            {
+                // The reader or the connection can fail after the bind response arrives. EndSession cannot
+                // close a session that is not alive yet, so fail the bind (the caller destroys the connection
+                // and the client reconnects) rather than report a bound session that nothing reads.
+                if (vEndedWhileBinding != null) { throw new SmppBindException(vEndedWhileBinding); }
+                vTimer.Start();
+                vIsAlive = true;
+                vState = boundState;
             }
         }
 
@@ -465,7 +475,13 @@ namespace JamaaTech.Smpp.Net.Lib
                 EndSession(SmppSessionCloseReason.UnbindRequested, null);
                 return;
             }
-            resp = RaisePduReceivedEvent(pdu);
+            var received = RaisePduReceivedEvent(pdu);
+            if (received?.DeferredResponse != null)
+            {
+                _ = SendDeferredResponseAsync(pdu, received.DeferredResponse);
+                return;
+            }
+            resp = received?.Response;
             if (resp == null)
             {
                 if (pdu.HasResponse)
@@ -513,23 +529,43 @@ namespace JamaaTech.Smpp.Net.Lib
             catch {/*silent catch*/}
         }
 
-        private ResponsePDU RaisePduReceivedEvent(RequestPDU pdu)
+        private async Task SendDeferredResponseAsync(RequestPDU request, Task<ResponsePDU> deferred)
+        {
+            ResponsePDU resp = null;
+            try { resp = await deferred.ConfigureAwait(false); }
+            catch (Exception ex)
+            {
+                Logger.LogWarning("200030:Deferred {CommandType} response failed with {ExceptionType}; answered with ESME_RX_T_APPN",
+                    request.Header.CommandType, ex.GetType().Name);
+            }
+            if (resp == null)
+            {
+                resp = request.CreateDefaultResponse();
+                resp.Header.ErrorCode = SmppErrorCode.ESME_RX_T_APPN;
+            }
+            try { SendPduBase(resp); }
+            catch {/*Silent catch: the session ended while the response was pending*/}
+        }
+
+        private PduReceivedEventArgs RaisePduReceivedEvent(RequestPDU pdu)
         {
             /*
              * PduReceived event is not raised asynchronously as this method is 
              * being called asynchronously by a worker thread from the thread pool.
              */
-            if (PduReceived == null) { return null; }
+            var handlers = PduReceived;
+            if (handlers == null) { return null; }
             PduReceivedEventArgs e = new PduReceivedEventArgs(pdu);
-            PduReceived(this, e);
-            return e.Response;
+            handlers(this, e);
+            return e;
         }
 
         private void RaiseSessionClosedEvent(SmppSessionCloseReason reason, Exception exception)
         {
-            if (SessionClosed == null) { return; }
+            var handlers = SessionClosed;
+            if (handlers == null) { return; }
             SmppSessionClosedEventArgs e = new SmppSessionClosedEventArgs(reason, exception);
-            foreach (EventHandler<SmppSessionClosedEventArgs> del in SessionClosed.GetInvocationList())
+            foreach (EventHandler<SmppSessionClosedEventArgs> del in handlers.GetInvocationList())
             {
                 Task.Run(() =>
                 {

@@ -16,6 +16,8 @@
 
 using JamaaTech.Smpp.Net.Lib.Protocol;
 using System;
+using System.Collections.Generic;
+using System.Threading.Tasks;
 
 namespace JamaaTech.Smpp.Net.Client
 {
@@ -26,6 +28,9 @@ namespace JamaaTech.Smpp.Net.Client
     {
         #region Variables
         private ShortMessage vShortMessage;
+        private List<Task> vAcknowledgements;
+        private bool vAcknowledgementClosed;
+        private readonly object vSyncRoot = new object();
         #endregion
 
         #region Constructors
@@ -46,6 +51,43 @@ namespace JamaaTech.Smpp.Net.Client
         public ShortMessage ShortMessage
         {
             get { return vShortMessage; }
+        }
+        #endregion
+
+        #region Methods
+        /// <summary>
+        /// Holds back the SMSC's acknowledgement of a received message until <paramref name="processing"/>
+        /// completes. Call it from a <see cref="SmppClient.MessageReceived"/> handler, before the handler returns.
+        /// The message is acknowledged when every deferred task succeeds. It is rejected with a temporary
+        /// error (<c>ESME_RX_T_APPN</c>), so the SMSC redelivers it, when a task fails or does not finish within
+        /// <see cref="SmppClient.MessageAcknowledgementTimeout"/>.
+        /// </summary>
+        /// <param name="processing">The work that must succeed before the message is acknowledged.</param>
+        /// <exception cref="InvalidOperationException">The handlers have returned and the response is decided.</exception>
+        public void DeferAcknowledgement(Task processing)
+        {
+            if (processing == null) { throw new ArgumentNullException(nameof(processing)); }
+            lock (vSyncRoot)
+            {
+                // Too late, for example after an await in an async void handler: the message would be
+                // acknowledged without waiting, which is the loss this method exists to prevent.
+                if (vAcknowledgementClosed)
+                { throw new InvalidOperationException("Defer the acknowledgement before the MessageReceived handler returns."); }
+                (vAcknowledgements ??= new List<Task>()).Add(processing);
+            }
+        }
+
+        /// <summary>
+        /// Ends deferral and returns the work the acknowledgement waits for, or <see langword="null"/> when
+        /// nothing deferred it.
+        /// </summary>
+        internal Task CloseDeferredAcknowledgement()
+        {
+            lock (vSyncRoot)
+            {
+                vAcknowledgementClosed = true;
+                return vAcknowledgements == null ? null : Task.WhenAll(vAcknowledgements);
+            }
         }
         #endregion
     }

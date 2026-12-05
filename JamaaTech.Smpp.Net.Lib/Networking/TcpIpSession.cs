@@ -214,8 +214,9 @@ namespace JamaaTech.Smpp.Net.Lib.Networking
 
         private void RaiseSessionClosedEvent(SessionCloseReason reason, Exception ex)
         {
-            if (SessionClosed == null) { return; }
-            var delegates = SessionClosed.GetInvocationList();
+            var handlers = SessionClosed;
+            if (handlers == null) { return; }
+            var delegates = handlers.GetInvocationList();
             foreach (EventHandler<TcpIpSessionClosedEventArgs> del in delegates)
             {
                 if (del == null) continue;
@@ -236,8 +237,9 @@ namespace JamaaTech.Smpp.Net.Lib.Networking
 
         private void RaiseSessionExceptionEvent(Exception ex)
         {
-            if (SessionException == null) { return; }
-            foreach (EventHandler<TcpIpSessionExceptionEventArgs> del in SessionException.GetInvocationList())
+            var handlers = SessionException;
+            if (handlers == null) { return; }
+            foreach (EventHandler<TcpIpSessionExceptionEventArgs> del in handlers.GetInvocationList())
             {
                 Task.Run(() =>
                 {
