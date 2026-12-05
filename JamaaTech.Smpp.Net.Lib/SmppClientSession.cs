@@ -38,6 +38,9 @@ namespace JamaaTech.Smpp.Net.Lib
         private TcpIpSession vTcpIpSession;
         private object vSyncRoot;
         private bool vIsAlive;
+        // Set when the session is ended before it is alive (the reader or the connection failed while
+        // binding), so the bind fails instead of reporting a session that nothing reads.
+        private Exception vEndedWhileBinding;
         private SmppSessionState vState;
         private int vDefaultResponseTimeout;
 
@@ -303,7 +306,12 @@ namespace JamaaTech.Smpp.Net.Lib
         {
             lock (vSyncRoot)
             {
-                if (!vIsAlive) { return; }
+                if (!vIsAlive)
+                {
+                    vEndedWhileBinding ??= exception ?? new SmppException(SmppErrorCode.ESME_RBINDFAIL,
+                        "The session ended while binding: " + reason);
+                    return;
+                }
                 vIsAlive = false;
                 ChangeState(SmppSessionState.Closed);
             }
@@ -394,20 +402,22 @@ namespace JamaaTech.Smpp.Net.Lib
             vPassword = bindInfo.Password;
             vAddressTon = bindInfo.AddressTon;
             vAddressNpi = bindInfo.AddressNpi;
-            //Start timer
-            vTimer.Start();
-            vIsAlive = true;
-            switch (bindReq.Header.CommandType)
+            var boundState = bindReq.Header.CommandType switch
             {
-                case CommandType.BindTransceiver:
-                    ChangeState(SmppSessionState.Transceiver);
-                    break;
-                case CommandType.BindReceiver:
-                    ChangeState(SmppSessionState.Receiver);
-                    break;
-                case CommandType.BindTransmitter:
-                    ChangeState(SmppSessionState.Transmitter);
-                    break;
+                CommandType.BindTransceiver => SmppSessionState.Transceiver,
+                CommandType.BindReceiver => SmppSessionState.Receiver,
+                CommandType.BindTransmitter => SmppSessionState.Transmitter,
+                _ => vState
+            };
+            lock (vSyncRoot)
+            {
+                // The reader or the connection can fail after the bind response arrives. EndSession cannot
+                // close a session that is not alive yet, so fail the bind (the caller destroys the connection
+                // and the client reconnects) rather than report a bound session that nothing reads.
+                if (vEndedWhileBinding != null) { throw new SmppBindException(vEndedWhileBinding); }
+                vTimer.Start();
+                vIsAlive = true;
+                vState = boundState;
             }
         }
 

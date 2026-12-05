@@ -747,7 +747,7 @@ namespace JamaaTech.Smpp.Net.Client
                     catch (Exception ex)
                     {
                         // Unanswered, the SMSC would only time out; a temporary error makes it redeliver now.
-                        received.CloseDeferredAcknowledgement();
+                        ObserveLateFailure(received.CloseDeferredAcknowledgement(), pdu.Header.CommandType);
                         LogRejectedMessage(pdu.Header.CommandType, ex);
                         e.Response = RejectForRedelivery(pdu);
                         return;
@@ -795,6 +795,7 @@ namespace JamaaTech.Smpp.Net.Client
                     _logger.LogWarning(
                         "200028:SMPP {CommandType} mobile-originated message was not processed within {Timeout} ms; rejected with ESME_RX_T_APPN so the SMSC can redeliver it",
                         pdu.Header.CommandType, timeout);
+                    ObserveLateFailure(processing, pdu.Header.CommandType);
                     return RejectForRedelivery(pdu);
                 }
             }
@@ -802,6 +803,26 @@ namespace JamaaTech.Smpp.Net.Client
             LogRejectedMessage(pdu.Header.CommandType,
                 processing.Exception?.Flatten().InnerException ?? new TaskCanceledException(processing));
             return RejectForRedelivery(pdu);
+        }
+
+        /// <summary>
+        /// Logs deferred work that fails after its message was already rejected (timed out, or its handler threw),
+        /// so the failure is recorded instead of going unobserved.
+        /// </summary>
+        private void ObserveLateFailure(Task processing, CommandType commandType)
+        {
+            if (processing == null) { return; }
+            processing.ContinueWith(task =>
+                {
+                    var failure = task.Exception?.Flatten().InnerException ?? (Exception)new TaskCanceledException(task);
+                    // The type only: the receiver's exception may describe the subscriber's message.
+                    _logger.LogWarning(
+                        "200031:SMPP {CommandType} mobile-originated message processing failed with {ExceptionType} after the message was rejected for redelivery",
+                        commandType, failure.GetType().Name);
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.NotOnRanToCompletion | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
         }
 
         private void LogRejectedMessage(CommandType commandType, Exception failure) =>

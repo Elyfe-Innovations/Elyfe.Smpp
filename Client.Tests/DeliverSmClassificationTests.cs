@@ -183,6 +183,40 @@ public class DeliverSmClassificationTests
     }
 
     [Fact]
+    public async Task Deferred_work_that_fails_after_its_message_timed_out_is_still_logged()
+    {
+        var late = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var harness = await Harness.StartAsync(
+            onReceived: (_, e) => e.DeferAcknowledgement(late.Task), acknowledgementTimeout: 200);
+
+        var response = await harness.Smsc.PushAsync(CommandType.DeliverSm, EsmClass.Default, CodeText);
+        Assert.Equal(SmppErrorCode.ESME_RX_T_APPN, response.Header.ErrorCode);
+        late.SetException(new InvalidOperationException($"route failed for {Subscriber}"));
+
+        var warning = await harness.WaitForLogAsync(entry => entry.Message.StartsWith("200031:"));
+        Assert.Contains(nameof(InvalidOperationException), warning.Message);
+        harness.AssertNoLogAboveDebugContains(Subscriber, CodeText);
+    }
+
+    [Fact]
+    public async Task Deferred_work_that_fails_after_its_handler_threw_is_still_logged()
+    {
+        var late = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var harness = await Harness.StartAsync(onReceived: (_, e) =>
+        {
+            e.DeferAcknowledgement(late.Task);
+            throw new InvalidOperationException("handler failed");
+        });
+
+        var response = await harness.Smsc.PushAsync(CommandType.DeliverSm, EsmClass.Default, CodeText);
+        Assert.Equal(SmppErrorCode.ESME_RX_T_APPN, response.Header.ErrorCode);
+        late.SetException(new TimeoutException());
+
+        var warning = await harness.WaitForLogAsync(entry => entry.Message.StartsWith("200031:"));
+        Assert.Contains(nameof(TimeoutException), warning.Message);
+    }
+
+    [Fact]
     public async Task A_subscriber_message_without_a_deferral_is_acknowledged_when_the_handler_returns()
     {
         await using var harness = await Harness.StartAsync(onReceived: (_, _) => { });
@@ -269,6 +303,46 @@ public class DeliverSmClassificationTests
 
         Assert.True(await harness.Smsc.Ended.WaitAsync(TimeSpan.FromSeconds(4)).ContinueWith(t => t.IsCompletedSuccessfully),
             "The session stayed bound after its reader failed.");
+    }
+
+    [Fact]
+    public async Task A_reader_failure_right_after_the_bind_response_does_not_leave_a_bound_session_unread()
+    {
+        // The reader can fail between the bind response and the session becoming alive, when ending the
+        // session used to be ignored: the client reported Connected with nothing reading the SMSC. Racy by
+        // nature, so repeat it; either ordering must end the session.
+        for (var attempt = 0; attempt < 50; attempt++)
+        {
+            await using var smsc = new FakeSmsc();
+            var client = new SmppClient
+            {
+                AutoReconnectDelay = 60_000,
+                Properties =
+                {
+                    Host = "127.0.0.1",
+                    Port = (ushort)smsc.Port,
+                    SystemId = "esme",
+                    Password = "pw",
+                    SystemType = "",
+                    InterfaceVersion = InterfaceVersion.v34
+                }
+            };
+            try
+            {
+                var connect = Task.Run(() => client.ForceConnect(5000));
+                await smsc.RespondToBindAsync(await smsc.AcceptBindRequestAsync());
+                // A command_length below the 16-byte header fails the reader outside its TCP and PDU handling.
+                await smsc.WriteRawAsync([0, 0, 0, 8, 0, 0, 0, 0x15, 0, 0, 0, 0, 0, 0, 0, 1]);
+
+                try { await connect; } catch (SmppBindException) { /* failed while binding: the session is gone */ }
+                Assert.True(await smsc.SessionEndsAsync(TimeSpan.FromSeconds(5)),
+                    $"Attempt {attempt}: the session stayed bound after its reader failed.");
+            }
+            finally
+            {
+                client.Dispose();
+            }
+        }
     }
 
     [Fact]
