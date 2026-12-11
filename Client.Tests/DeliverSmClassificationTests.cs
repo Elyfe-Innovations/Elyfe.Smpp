@@ -107,6 +107,57 @@ public class DeliverSmClassificationTests
     }
 
     [Fact]
+    public async Task Deferred_receipt_waits_for_all_handlers_before_success()
+    {
+        var recorded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var processed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var harness = await Harness.StartAsync(onDelivered: (_, e) =>
+        {
+            e.DeferAcknowledgement(recorded.Task);
+            e.DeferAcknowledgement(processed.Task);
+        });
+
+        var push = harness.Smsc.PushAsync(CommandType.DeliverSm, EsmClass.DeliveryReceipt, "id:1 stat:DELIVRD");
+        await harness.WaitUntilAsync(() => !harness.Delivered.IsEmpty);
+        recorded.SetResult();
+        Assert.NotSame(push, await Task.WhenAny(push, Task.Delay(300)));
+        processed.SetResult();
+        Assert.Equal(SmppErrorCode.ESME_ROK, (await push).Header.ErrorCode);
+        Assert.Empty(harness.Received);
+    }
+
+    [Theory]
+    [InlineData("throw")]
+    [InlineData("fault")]
+    [InlineData("timeout")]
+    [InlineData("cancel")]
+    public async Task Unprocessed_receipts_request_redelivery_without_logging_content(string failure)
+    {
+        var processing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var harness = await Harness.StartAsync(acknowledgementTimeout: 300, onDelivered: (_, e) =>
+        {
+            var error = new InvalidOperationException($"receipt contained {Subscriber} {CodeText}");
+            if (failure == "throw") throw error;
+            if (failure == "fault") processing.SetException(error);
+            if (failure == "cancel") processing.SetCanceled();
+            e.DeferAcknowledgement(processing.Task);
+        });
+
+        var response = await harness.Smsc.PushAsync(CommandType.DeliverSm, EsmClass.DeliveryReceipt, CodeText);
+        Assert.Equal(SmppErrorCode.ESME_RX_T_APPN, response.Header.ErrorCode);
+        processing.TrySetResult();
+        harness.AssertNoLogAboveDebugContains(Subscriber, CodeText);
+    }
+
+    [Fact]
+    public async Task An_unsubscribed_receipt_keeps_the_default_acknowledgement()
+    {
+        await using var harness = await Harness.StartAsync(subscribe: false);
+        var response = await harness.Smsc.PushAsync(CommandType.DeliverSm, EsmClass.DeliveryReceipt, "id:1 stat:DELIVRD");
+        Assert.Equal(SmppErrorCode.ESME_ROK, response.Header.ErrorCode);
+    }
+
+    [Fact]
     public async Task An_unclassified_deliver_sm_is_acknowledged_and_logged_without_its_content()
     {
         await using var harness = await Harness.StartAsync();
@@ -461,7 +512,8 @@ public class DeliverSmClassificationTests
         public ConcurrentQueue<TextMessage> Delivered { get; } = new();
 
         public static async Task<Harness> StartAsync(bool subscribe = true,
-            EventHandler<MessageEventArgs>? onReceived = null, int acknowledgementTimeout = 10000)
+            EventHandler<MessageEventArgs>? onReceived = null, int acknowledgementTimeout = 10000,
+            EventHandler<MessageEventArgs>? onDelivered = null)
         {
             var smsc = new FakeSmsc();
             var logs = new CapturingLoggerFactory();
@@ -482,6 +534,8 @@ public class DeliverSmClassificationTests
                 }
             };
             var harness = new Harness(client, smsc, logs, subscribe, onReceived);
+            if (onDelivered is not null)
+                client.MessageDelivered += onDelivered;
             var bound = smsc.AcceptBindAsync();
             await Task.Run(() => client.ForceConnect(5000));
             await bound;
