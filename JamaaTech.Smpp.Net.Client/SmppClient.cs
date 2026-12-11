@@ -63,7 +63,8 @@ namespace JamaaTech.Smpp.Net.Client
         public event EventHandler<MessageEventArgs> MessageReceived;
 
         /// <summary>
-        /// Occurs when a message delivery notification is received
+        /// Occurs when a message delivery notification is received. Handlers can call
+        /// <see cref="MessageEventArgs.DeferAcknowledgement"/> before returning to defer the response.
         /// </summary>
         public event EventHandler<MessageEventArgs> MessageDelivered;
 
@@ -138,7 +139,7 @@ namespace JamaaTech.Smpp.Net.Client
         }
 
         /// <summary>
-        /// Gets or sets the time in milliseconds a received message waits for work deferred with
+        /// Gets or sets the time in milliseconds a received message or receipt waits for work deferred with
         /// <see cref="MessageEventArgs.DeferAcknowledgement"/> before it is rejected for redelivery.
         /// Keep it below the SMSC's response timer. Defaults to 10000.
         /// </summary>
@@ -629,11 +630,6 @@ namespace JamaaTech.Smpp.Net.Client
             RaiseConnectionStateChangeEvent(newState, oldState);
         }
 
-        private void RaiseMessageDeliveredEvent(ShortMessage message)
-        {
-            MessageDelivered?.Invoke(this, new MessageEventArgs(message));
-        }
-
         private void RaiseMessageSentEvent(ShortMessage message)
         {
             MessageSent?.Invoke(this, new MessageEventArgs(message));
@@ -742,18 +738,7 @@ namespace JamaaTech.Smpp.Net.Client
                         e.Response.Header.ErrorCode = SmppErrorCode.ESME_RX_T_APPN;
                         return;
                     }
-                    var received = new MessageEventArgs(message);
-                    try { receivedHandlers(this, received); }
-                    catch (Exception ex)
-                    {
-                        // Unanswered, the SMSC would only time out; a temporary error makes it redeliver now.
-                        ObserveLateFailure(received.CloseDeferredAcknowledgement(), pdu.Header.CommandType);
-                        LogRejectedMessage(pdu.Header.CommandType, ex);
-                        e.Response = RejectForRedelivery(pdu);
-                        return;
-                    }
-                    var deferred = received.CloseDeferredAcknowledgement();
-                    if (deferred != null) { e.DeferredResponse = AcknowledgeWhenProcessedAsync(pdu, deferred); }
+                    DispatchIncomingMessage(e, pdu, message, receivedHandlers);
                     return;
                 case DeliveryKind.Unclassified:
                     // Acknowledged (the default response) but neither a message nor a receipt, so nothing
@@ -773,8 +758,29 @@ namespace JamaaTech.Smpp.Net.Client
                 message.NetworkErrorCode = pdu.GetOptionalParamBytes(Tag.network_error_code);
                 // Extract user message reference
                 message.UserMessageReference = pdu.GetOptionalParamString(Tag.user_message_reference);
-                RaiseMessageDeliveredEvent(message);
+                // A client may subscribe only to mobile-originated messages.
+                // Preserve immediate success for receipts without a subscriber.
+                var deliveredHandlers = MessageDelivered;
+                if (deliveredHandlers != null)
+                    DispatchIncomingMessage(e, pdu, message, deliveredHandlers);
             }
+        }
+
+        private void DispatchIncomingMessage(PduReceivedEventArgs e, SingleDestinationPDU pdu,
+            ShortMessage message, EventHandler<MessageEventArgs> handlers)
+        {
+            var received = new MessageEventArgs(message);
+            try { handlers(this, received); }
+            catch (Exception ex)
+            {
+                ObserveLateFailure(received.CloseDeferredAcknowledgement(), pdu.Header.CommandType);
+                LogRejectedMessage(pdu.Header.CommandType, ex);
+                e.Response = RejectForRedelivery(pdu);
+                return;
+            }
+
+            var deferred = received.CloseDeferredAcknowledgement();
+            if (deferred != null) { e.DeferredResponse = AcknowledgeWhenProcessedAsync(pdu, deferred); }
         }
 
         /// <summary>
@@ -793,7 +799,7 @@ namespace JamaaTech.Smpp.Net.Client
                 {
                     // The work carries on and may still succeed, so a redelivery can be processed twice.
                     _logger.LogWarning(
-                        "200028:SMPP {CommandType} mobile-originated message was not processed within {Timeout} ms; rejected with ESME_RX_T_APPN so the SMSC can redeliver it",
+                        "200028:SMPP {CommandType} inbound message was not processed within {Timeout} ms; rejected with ESME_RX_T_APPN so the SMSC can redeliver it",
                         pdu.Header.CommandType, timeout);
                     ObserveLateFailure(processing, pdu.Header.CommandType);
                     return RejectForRedelivery(pdu);
@@ -817,7 +823,7 @@ namespace JamaaTech.Smpp.Net.Client
                     var failure = task.Exception?.Flatten().InnerException ?? (Exception)new TaskCanceledException(task);
                     // The type only: the receiver's exception may describe the subscriber's message.
                     _logger.LogWarning(
-                        "200031:SMPP {CommandType} mobile-originated message processing failed with {ExceptionType} after the message was rejected for redelivery",
+                        "200031:SMPP {CommandType} inbound message processing failed with {ExceptionType} after the message was rejected for redelivery",
                         commandType, failure.GetType().Name);
                 },
                 CancellationToken.None,
@@ -828,7 +834,7 @@ namespace JamaaTech.Smpp.Net.Client
         private void LogRejectedMessage(CommandType commandType, Exception failure) =>
             // The type only: the receiver's exception may describe the subscriber's message.
             _logger.LogWarning(
-                "200029:SMPP {CommandType} mobile-originated message processing failed with {ExceptionType}; rejected with ESME_RX_T_APPN so the SMSC can redeliver it",
+                "200029:SMPP {CommandType} inbound message processing failed with {ExceptionType}; rejected with ESME_RX_T_APPN so the SMSC can redeliver it",
                 commandType, failure.GetType().Name);
 
         private static ResponsePDU RejectForRedelivery(SingleDestinationPDU pdu)
