@@ -113,12 +113,9 @@ public abstract class SendSmPDU : SmPDU
       }
       catch (Exception ex)
       {
-        Logger.LogError(ex, "20023:UDH field parsing error - {Length} message bytes", msgBytes.Length);
-        if (Logger.IsEnabled(LogLevel.Debug)) Logger.LogDebug("20023:Unparsed message bytes: {MessageBytes}", new ByteBuffer(msgBytes).DumpString());
+        Logger.LogError("20023:UDH field parsing error - {Length} message bytes ({ExceptionType})", msgBytes.Length, ex.GetType().Name);
         if (vTraceSwitch.TraceError)
-          Trace.WriteLine(string.Format(
-            "20023:UDH field parsing error - {0} {1};",
-            new ByteBuffer(msgBytes).DumpString(), ex.Message));
+          Trace.WriteLine($"20023:UDH field parsing error - {msgBytes.Length} message bytes");
         throw;
       }
     }
@@ -131,12 +128,10 @@ public abstract class SendSmPDU : SmPDU
     }
     catch (Exception ex1)
     {
-      Logger.LogError(ex1, "200019:SMS message decoding failure - data_coding {DataCoding}, {Length} message bytes", DataCoding, msgBytes.Length);
-      if (Logger.IsEnabled(LogLevel.Debug)) Logger.LogDebug("200019:Undecoded message bytes: {MessageBytes}", new ByteBuffer(msgBytes).DumpString());
+      Logger.LogError("200019:SMS decoding failure - data_coding {DataCoding}, {Length} message bytes ({ExceptionType})",
+        DataCoding, msgBytes.Length, ex1.GetType().Name);
       if (vTraceSwitch.TraceError)
-        Trace.WriteLine(string.Format(
-          "200019:SMS message decoding failure - {0} {1};",
-          new ByteBuffer(msgBytes).DumpString(), ex1.Message));
+        Trace.WriteLine($"200019:SMS decoding failure - {msgBytes.Length} message bytes");
       throw;
     }
   }

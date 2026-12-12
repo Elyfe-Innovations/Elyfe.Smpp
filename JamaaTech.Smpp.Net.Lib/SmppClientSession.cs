@@ -192,17 +192,10 @@ namespace JamaaTech.Smpp.Net.Lib
             try { vTrans.Send(pdu); }
             catch (Exception ex)
             {
-                ByteBuffer buffer = new ByteBuffer(pdu.GetBytes());
-                // A submit_sm body holds the recipient and the text (OTP codes): never log it above Debug.
-                Logger.LogError(ex, "200022:PDU send operation failed - {CommandType} sequence {SequenceNumber} ({Length} bytes)",
-                    pdu.Header.CommandType, pdu.Header.SequenceNumber, buffer.Length);
-                if (Logger.IsEnabled(LogLevel.Debug)) Logger.LogDebug("200022:Unsent PDU: {Pdu}", buffer.DumpString());
-                if (vTraceSwitch.TraceInfo)
-                {
-                    Trace.WriteLine(string.Format(
-                        "200022:PDU send operation failed - {0} {1};",
-                        buffer.DumpString(), ex.Message));
-                }
+                // Never reserialize a failed request for a diagnostic. It may contain
+                // private data, and the serializer itself may be the source of the error.
+                LogSendFailure(pdu, ex);
+                throw;
             }
         }
 
@@ -217,18 +210,17 @@ namespace JamaaTech.Smpp.Net.Lib
             }
             catch (Exception ex)
             {
-                ByteBuffer buffer = new ByteBuffer(pdu.GetBytes());
-                // A submit_sm body holds the recipient and the text (OTP codes): never log it above Debug.
-                Logger.LogError(ex, "200022:PDU send operation failed - {CommandType} sequence {SequenceNumber} ({Length} bytes)",
-                    pdu.Header.CommandType, pdu.Header.SequenceNumber, buffer.Length);
-                if (Logger.IsEnabled(LogLevel.Debug)) Logger.LogDebug("200022:Unsent PDU: {Pdu}", buffer.DumpString());
-                if (vTraceSwitch.TraceInfo)
-                {
-                    Trace.WriteLine(string.Format(
-                        "200022:PDU send operation failed - {0} {1};",
-                        buffer.DumpString(), ex.Message));
-                }
+                LogSendFailure(pdu, ex);
+                throw;
             }
+        }
+
+        private static void LogSendFailure(PDU pdu, Exception ex)
+        {
+            Logger.LogError("200022:PDU send operation failed - {CommandType} sequence {SequenceNumber} ({ExceptionType})",
+                pdu.Header.CommandType, pdu.Header.SequenceNumber, ex.GetType().Name);
+            if (vTraceSwitch.TraceInfo)
+                Trace.WriteLine($"200022:PDU send operation failed - {pdu.Header.CommandType} {ex.GetType().Name}");
         }
 
         public async Task<ResponsePDU> SendPduAsync(RequestPDU pdu, int timeout, CancellationToken cancellationToken = default)
@@ -461,7 +453,7 @@ namespace JamaaTech.Smpp.Net.Lib
                 EndSession(SmppSessionCloseReason.EnquireLinkTimeout, null);
             }
             catch (SmppException) { /*Silent catch*/} //Incorrect bind status for a given command
-            catch (TcpIpException) {/*Silent catch*/ }
+            catch (TcpIpException ex) { EndSession(SmppSessionCloseReason.TcpIpSessionError, ex); }
         }
 
         private void PduRequestProcessorCallback(RequestPDU pdu)
