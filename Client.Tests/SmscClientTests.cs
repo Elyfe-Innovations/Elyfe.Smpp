@@ -93,6 +93,38 @@ public class SmscClientTests
     }
 
     [Fact]
+    public async Task A_state_observer_can_wait_for_a_disconnect_on_another_thread()
+    {
+        await using var peer = new FakeSmsc();
+        using var client = CreateClient(peer);
+        using var resume = new ManualResetEventSlim();
+        var bound = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observed = new System.Collections.Concurrent.ConcurrentQueue<SmppConnectionState>();
+        client.ConnectionStateChanged += (_, e) =>
+        {
+            observed.Enqueue(e.NewState);
+            if (e.NewState != SmppConnectionState.Bound) return;
+            bound.TrySetResult();
+            resume.Wait(Timeout + Timeout);
+        };
+
+        var connect = Task.WhenAll(peer.AcceptBindAsync(), Task.Run(() => client.ConnectAsync()));
+        await bound.Task.WaitAsync(Timeout);
+        var disconnect = Task.Run(() => client.DisconnectAsync());
+        try { await disconnect.WaitAsync(Timeout); }
+        finally
+        {
+            resume.Set();
+            await Task.WhenAll(connect, disconnect).WaitAsync(Timeout);
+        }
+
+        await peer.Ended.WaitAsync(Timeout);
+        Assert.Equal(SmppConnectionState.Closed, client.ConnectionState);
+        Assert.Equal(new[] { SmppConnectionState.Connecting, SmppConnectionState.Bound,
+            SmppConnectionState.Unbinding, SmppConnectionState.Closed }, observed);
+    }
+
+    [Fact]
     public async Task Disconnect_while_binding_cannot_publish_a_late_session()
     {
         await using var peer = new FakeSmsc();
