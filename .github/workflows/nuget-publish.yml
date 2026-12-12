@@ -37,12 +37,11 @@ jobs:
       - name: Build
         run: dotnet build --configuration Release --no-restore Elyfe.Smpp.slnx
 
-      # Scoped to the library tests. JamaaTech.Smpp.Net.Client.Tests cannot run yet:
-      # SmppClientSession exposes only a private constructor, so Moq cannot subclass it
-      # and every test that mocks a session fails with "Parent does not have a default
-      # constructor". Widen this to the solution once that type offers a seam.
-      - name: Test
-        run: dotnet test --configuration Release --no-build Tests/JamaaTech.Smpp.Net.Lib.Tests/JamaaTech.Smpp.Net.Lib.Tests.csproj --logger trx --results-directory TestResults
+      - name: Test protocol
+        run: dotnet test --configuration Release --no-build Tests/JamaaTech.Smpp.Net.Lib.Tests/JamaaTech.Smpp.Net.Lib.Tests.csproj --logger "trx;LogFileName=protocol.trx" --results-directory TestResults
+
+      - name: Test clients
+        run: dotnet test --configuration Release --no-build Client.Tests/Client.Tests.csproj --logger "trx;LogFileName=client.trx" --results-directory TestResults
 
       - name: Publish test results
         uses: dorny/test-reporter@v2

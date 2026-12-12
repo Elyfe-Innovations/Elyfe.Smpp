@@ -149,7 +149,8 @@ namespace JamaaTech.Smpp.Net.Lib
             //--
             header = PDUHeader.Parse(new ByteBuffer(headerBytes), vSmppEncodingService);
             if (Logger.IsEnabled(LogLevel.Trace))
-                Logger.LogTrace("PDU header: {PduHeader}", LoggingExtensions.DumpString(header, vSmppEncodingService));
+                Logger.LogTrace("PDU header: {CommandType} sequence {SequenceNumber} ({CommandLength} bytes)",
+                    header.CommandType, header.SequenceNumber, header.CommandLength);
 
             try { pdu = PDU.CreatePDU(header, vSmppEncodingService); }
             catch (InvalidPDUCommandException inv_ex)
@@ -163,12 +164,8 @@ namespace JamaaTech.Smpp.Net.Lib
                 }
                 Logger.LogWarning("200011:Invalid PDU command type: 0x{CommandId:X8} ({CommandLength} bytes)",
                     (uint)header.CommandType, header.CommandLength);
-                if (Logger.IsEnabled(LogLevel.Debug)) Logger.LogDebug("200011:Invalid PDU: {Pdu}", iBuffer.DumpString());
                 if (vTraceSwitch.TraceWarning)
-                {
-                    Trace.WriteLine(string.Format(
-                        "200011:Invalid PDU command type:{0};", iBuffer.DumpString()));
-                }
+                    Trace.WriteLine($"200011:Invalid PDU command type: {(uint)header.CommandType:X8}");
                 RaisePduErrorEvent(inv_ex, iBuffer.ToBytes(), header, null);
                 throw;
             }
@@ -193,14 +190,10 @@ namespace JamaaTech.Smpp.Net.Lib
                 pBuffer.Append(headerBytes);
                 pBuffer.Append(bodyBytes);
                 RaisePduErrorEvent(pdu_ex, pBuffer.ToBytes(), header, pdu);
-                Logger.LogWarning(pdu_ex, "200013:Malformed PDU body received: {CommandType} ({CommandLength} bytes)",
+                Logger.LogWarning("200013:Malformed PDU body received: {CommandType} ({CommandLength} bytes)",
                     header.CommandType, header.CommandLength);
-                if (Logger.IsEnabled(LogLevel.Debug)) Logger.LogDebug("200013:Malformed PDU: {Pdu}", pBuffer.DumpString());
                 if (vTraceSwitch.TraceWarning)
-                {
-                    Trace.WriteLine(string.Format(
-                        "200013:Malformed PDU body received:{0} {1};", pBuffer.DumpString(), pdu_ex.Message));
-                }
+                    Trace.WriteLine($"200013:Malformed PDU body received: {header.CommandType}");
                 throw;
             }
             return pdu;

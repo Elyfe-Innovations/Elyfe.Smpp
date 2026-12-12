@@ -106,7 +106,7 @@ public class SubmitSm : SingleDestinationPDU
 
   public override ResponsePDU CreateDefaultResponse()
   {
-    var header = new PDUHeader(CommandType.DeliverSmResp, vHeader.SequenceNumber);
+    var header = new PDUHeader(CommandType.SubmitSmResp, vHeader.SequenceNumber);
     return new SubmitSmResp(header, vSmppEncodingService);
   }
 

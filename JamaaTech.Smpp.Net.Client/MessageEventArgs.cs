@@ -57,7 +57,8 @@ namespace JamaaTech.Smpp.Net.Client
         #region Methods
         /// <summary>
         /// Holds back the SMSC's acknowledgement of a received message until <paramref name="processing"/>
-        /// completes. Call it from a <see cref="SmppClient.MessageReceived"/> handler, before the handler returns.
+        /// completes. Call it before the <see cref="SmppClient.MessageReceived"/> or
+        /// <see cref="SmppClient.MessageDelivered"/> handler returns.
         /// The message is acknowledged when every deferred task succeeds. It is rejected with a temporary
         /// error (<c>ESME_RX_T_APPN</c>), so the SMSC redelivers it, when a task fails or does not finish within
         /// <see cref="SmppClient.MessageAcknowledgementTimeout"/>.
@@ -72,7 +73,7 @@ namespace JamaaTech.Smpp.Net.Client
                 // Too late, for example after an await in an async void handler: the message would be
                 // acknowledged without waiting, which is the loss this method exists to prevent.
                 if (vAcknowledgementClosed)
-                { throw new InvalidOperationException("Defer the acknowledgement before the MessageReceived handler returns."); }
+                { throw new InvalidOperationException("Defer the acknowledgement before the event handler returns."); }
                 (vAcknowledgements ??= new List<Task>()).Add(processing);
             }
         }

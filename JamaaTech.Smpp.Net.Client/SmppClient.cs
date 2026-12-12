@@ -63,7 +63,8 @@ namespace JamaaTech.Smpp.Net.Client
         public event EventHandler<MessageEventArgs> MessageReceived;
 
         /// <summary>
-        /// Occurs when a message delivery notification is received
+        /// Occurs when a message delivery notification is received. Handlers can call
+        /// <see cref="MessageEventArgs.DeferAcknowledgement"/> before returning to defer the response.
         /// </summary>
         public event EventHandler<MessageEventArgs> MessageDelivered;
 
@@ -138,7 +139,7 @@ namespace JamaaTech.Smpp.Net.Client
         }
 
         /// <summary>
-        /// Gets or sets the time in milliseconds a received message waits for work deferred with
+        /// Gets or sets the time in milliseconds a received message or receipt waits for work deferred with
         /// <see cref="MessageEventArgs.DeferAcknowledgement"/> before it is rejected for redelivery.
         /// Keep it below the SMSC's response timer. Defaults to 10000.
         /// </summary>
@@ -243,13 +244,15 @@ namespace JamaaTech.Smpp.Net.Client
             foreach (SendSmPDU pdu in message.GetMessagePDUs(vProperties.DefaultEncoding, vSmppEncodingService, destAddress, srcAddress))
             {
                 if (_logger.IsEnabled(LogLevel.Debug))
-                    _logger.LogDebug("SendMessage SendSmPDU: {Pdu}", LoggingExtensions.DumpString(pdu, vSmppEncodingService));
+                    _logger.LogDebug("Sending {CommandType} sequence {SequenceNumber}",
+                        pdu.Header.CommandType, pdu.Header.SequenceNumber);
                 ResponsePDU resp = SendPdu(pdu, timeOut);
                 var submitSmResp = resp as SubmitSmResp;
                 if (submitSmResp != null)
                 {
                     if (_logger.IsEnabled(LogLevel.Debug))
-                        _logger.LogDebug("SendMessage Response: {Response}", LoggingExtensions.DumpString(resp, vSmppEncodingService));
+                        _logger.LogDebug("Received {CommandType} sequence {SequenceNumber} status {Status}",
+                            resp.Header.CommandType, resp.Header.SequenceNumber, resp.Header.ErrorCode);
                     messageId = ((SubmitSmResp)resp).MessageID;
                 }
                 // Set the message id only if we have a valid message id
@@ -321,13 +324,15 @@ namespace JamaaTech.Smpp.Net.Client
             foreach (SendSmPDU pdu in message.GetMessagePDUs(vProperties.DefaultEncoding, vSmppEncodingService,destAddress, srcAddress))
             {
                 if (_logger.IsEnabled(LogLevel.Debug))
-                    _logger.LogDebug("SendMessage SendSmPDU: {Pdu}", LoggingExtensions.DumpString(pdu, vSmppEncodingService));
+                    _logger.LogDebug("Sending {CommandType} sequence {SequenceNumber}",
+                        pdu.Header.CommandType, pdu.Header.SequenceNumber);
                 ResponsePDU resp = await SendPduAsync(pdu, timeout, cancellationToken).ConfigureAwait(false);
                 var submitSmResp = resp as SubmitSmResp;
                 if (submitSmResp != null)
                 {
                     if (_logger.IsEnabled(LogLevel.Debug))
-                        _logger.LogDebug("SendMessage Response: {Response}", LoggingExtensions.DumpString(resp, vSmppEncodingService));
+                        _logger.LogDebug("Received {CommandType} sequence {SequenceNumber} status {Status}",
+                            resp.Header.CommandType, resp.Header.SequenceNumber, resp.Header.ErrorCode);
                     messageId = ((SubmitSmResp)resp).MessageID;
                 }
                 message.ReceiptedMessageId = messageId;
@@ -629,11 +634,6 @@ namespace JamaaTech.Smpp.Net.Client
             RaiseConnectionStateChangeEvent(newState, oldState);
         }
 
-        private void RaiseMessageDeliveredEvent(ShortMessage message)
-        {
-            MessageDelivered?.Invoke(this, new MessageEventArgs(message));
-        }
-
         private void RaiseMessageSentEvent(ShortMessage message)
         {
             MessageSent?.Invoke(this, new MessageEventArgs(message));
@@ -669,7 +669,8 @@ namespace JamaaTech.Smpp.Net.Client
             if (pdu == null) { return; }
 
             if (_logger.IsEnabled(LogLevel.Debug))
-                _logger.LogDebug("Received PDU: {Pdu}", LoggingExtensions.DumpString(pdu, vSmppEncodingService));
+                _logger.LogDebug("Received {CommandType} sequence {SequenceNumber} ({CommandLength} bytes)",
+                    pdu.Header.CommandType, pdu.Header.SequenceNumber, pdu.Header.CommandLength);
 
             if (vTraceSwitch.TraceVerbose)
             {
@@ -679,17 +680,10 @@ namespace JamaaTech.Smpp.Net.Client
             try { message = MessageFactory.CreateMessage(pdu); }
             catch (SmppException smppEx)
             {
-                // The PDU holds the subscriber's number and text: log its shape, dump it only at Debug.
-                _logger.LogError(smppEx, "200019:SMPP message decoding failure - {ErrorCode} - {CommandType} esm_class 0x{EsmClass:X2} data_coding {DataCoding} ({CommandLength} bytes)",
+                _logger.LogError("200019:SMPP message decoding failure - {ErrorCode} - {CommandType} esm_class 0x{EsmClass:X2} data_coding {DataCoding} ({CommandLength} bytes)",
                     smppEx.ErrorCode, pdu.Header.CommandType, (byte)pdu.EsmClass, pdu.DataCoding, pdu.Header.CommandLength);
-                if (_logger.IsEnabled(LogLevel.Debug))
-                    _logger.LogDebug("200019:Undecodable PDU: {Pdu}", new ByteBuffer(pdu.GetBytes()).DumpString());
                 if (vTraceSwitch.TraceError)
-                {
-                    Trace.WriteLine(string.Format(
-                        "200019:SMPP message decoding failure - {0} - {1} {2};",
-                        smppEx.ErrorCode, new ByteBuffer(pdu.GetBytes()).DumpString(), smppEx.Message));
-                }
+                    Trace.WriteLine($"200019:SMPP message decoding failure - {smppEx.ErrorCode}");
                 //Notify the SMSC that we encountered an error while processing the message
                 e.Response = pdu.CreateDefaultResponse();
                 e.Response.Header.ErrorCode = smppEx.ErrorCode;
@@ -697,35 +691,16 @@ namespace JamaaTech.Smpp.Net.Client
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "200019:SMPP message decoding failure - {CommandType} esm_class 0x{EsmClass:X2} data_coding {DataCoding} ({CommandLength} bytes)",
-                    pdu.Header.CommandType, (byte)pdu.EsmClass, pdu.DataCoding, pdu.Header.CommandLength);
-                if (_logger.IsEnabled(LogLevel.Debug))
-                    _logger.LogDebug("200019:Undecodable PDU: {Pdu}", new ByteBuffer(pdu.GetBytes()).DumpString());
+                _logger.LogError("200019:SMPP message decoding failure - {ExceptionType} - {CommandType} esm_class 0x{EsmClass:X2} data_coding {DataCoding} ({CommandLength} bytes)",
+                    ex.GetType().Name, pdu.Header.CommandType, (byte)pdu.EsmClass, pdu.DataCoding, pdu.Header.CommandLength);
                 if (vTraceSwitch.TraceError)
-                {
-                    Trace.WriteLine(string.Format(
-                        "200019:SMPP message decoding failure - {0} {1};",
-                        new ByteBuffer(pdu.GetBytes()).DumpString(), ex.Message));
-                }
+                    Trace.WriteLine($"200019:SMPP message decoding failure - {ex.GetType().Name}");
                 //Let the receiver know that this message was rejected
                 e.Response = pdu.CreateDefaultResponse();
                 e.Response.Header.ErrorCode = SmppErrorCode.ESME_RX_P_APPN; //ESME Receiver Reject Message
                 return;
             }
 
-            if (message != null && _logger.IsEnabled(LogLevel.Debug))
-                _logger.LogDebug("PduReceived: message: {Message}", LoggingExtensions.DumpString(message, vSmppEncodingService));
-
-            if (vTraceSwitch.TraceVerbose)
-            {
-#if DEBUG
-                Console.WriteLine(string.Format("PduReceived: pdu: Header:{0}, EsmClass:{1}, ServiceType:{2}, DataCoding:{3}", pdu.Header, pdu.EsmClass, pdu.ServiceType, pdu.DataCoding));
-#endif
-                Trace.WriteLine(string.Format("PduReceived: pdu: Header:{0}, EsmClass:{1}, ServiceType:{2}, DataCoding:{3}", pdu.Header, pdu.EsmClass, pdu.ServiceType, pdu.DataCoding));
-                if (message != null)
-                    Trace.WriteLine(string.Format("PduReceived: message: DestinationAddress:{0}, MessageCount:{1}, ReceiptedMessageId:{2}, RegisterDeliveryNotification:{3}, SegmentID:{4}, SequenceNumber:{5}, SourceAddress:{6}, UserMessageReference:{7}",
-                                                    message.DestinationAddress, message.MessageCount, message.ReceiptedMessageId, message.RegisterDeliveryNotification, message.SegmentID, message.SequenceNumber, message.SourceAddress, message.UserMessageReference));
-            }
             switch (ClassifyDelivery(pdu.EsmClass))
             {
                 case DeliveryKind.MobileOriginated:
@@ -742,18 +717,7 @@ namespace JamaaTech.Smpp.Net.Client
                         e.Response.Header.ErrorCode = SmppErrorCode.ESME_RX_T_APPN;
                         return;
                     }
-                    var received = new MessageEventArgs(message);
-                    try { receivedHandlers(this, received); }
-                    catch (Exception ex)
-                    {
-                        // Unanswered, the SMSC would only time out; a temporary error makes it redeliver now.
-                        ObserveLateFailure(received.CloseDeferredAcknowledgement(), pdu.Header.CommandType);
-                        LogRejectedMessage(pdu.Header.CommandType, ex);
-                        e.Response = RejectForRedelivery(pdu);
-                        return;
-                    }
-                    var deferred = received.CloseDeferredAcknowledgement();
-                    if (deferred != null) { e.DeferredResponse = AcknowledgeWhenProcessedAsync(pdu, deferred); }
+                    DispatchIncomingMessage(e, pdu, message, receivedHandlers);
                     return;
                 case DeliveryKind.Unclassified:
                     // Acknowledged (the default response) but neither a message nor a receipt, so nothing
@@ -773,12 +737,33 @@ namespace JamaaTech.Smpp.Net.Client
                 message.NetworkErrorCode = pdu.GetOptionalParamBytes(Tag.network_error_code);
                 // Extract user message reference
                 message.UserMessageReference = pdu.GetOptionalParamString(Tag.user_message_reference);
-                RaiseMessageDeliveredEvent(message);
+                // A client may subscribe only to mobile-originated messages.
+                // Preserve immediate success for receipts without a subscriber.
+                var deliveredHandlers = MessageDelivered;
+                if (deliveredHandlers != null)
+                    DispatchIncomingMessage(e, pdu, message, deliveredHandlers);
             }
         }
 
+        private void DispatchIncomingMessage(PduReceivedEventArgs e, SingleDestinationPDU pdu,
+            ShortMessage message, EventHandler<MessageEventArgs> handlers)
+        {
+            var received = new MessageEventArgs(message);
+            try { handlers(this, received); }
+            catch (Exception ex)
+            {
+                ObserveLateFailure(received.CloseDeferredAcknowledgement(), pdu.Header.CommandType);
+                LogRejectedMessage(pdu.Header.CommandType, ex);
+                e.Response = RejectForRedelivery(pdu);
+                return;
+            }
+
+            var deferred = received.CloseDeferredAcknowledgement();
+            if (deferred != null) { e.DeferredResponse = AcknowledgeWhenProcessedAsync(pdu, deferred); }
+        }
+
         /// <summary>
-        /// The response to a message whose acknowledgement a <see cref="MessageReceived"/> handler deferred:
+        /// Response when a <see cref="MessageReceived"/> or <see cref="MessageDelivered"/> handler defers acknowledgement.
         /// <c>ESME_ROK</c> once the work succeeds, otherwise <c>ESME_RX_T_APPN</c> so the SMSC redelivers it.
         /// Nothing blocks while the work runs: the session sends the response when this task completes.
         /// </summary>
@@ -793,7 +778,7 @@ namespace JamaaTech.Smpp.Net.Client
                 {
                     // The work carries on and may still succeed, so a redelivery can be processed twice.
                     _logger.LogWarning(
-                        "200028:SMPP {CommandType} mobile-originated message was not processed within {Timeout} ms; rejected with ESME_RX_T_APPN so the SMSC can redeliver it",
+                        "200028:SMPP {CommandType} inbound message was not processed within {Timeout} ms; rejected with ESME_RX_T_APPN so the SMSC can redeliver it",
                         pdu.Header.CommandType, timeout);
                     ObserveLateFailure(processing, pdu.Header.CommandType);
                     return RejectForRedelivery(pdu);
@@ -817,7 +802,7 @@ namespace JamaaTech.Smpp.Net.Client
                     var failure = task.Exception?.Flatten().InnerException ?? (Exception)new TaskCanceledException(task);
                     // The type only: the receiver's exception may describe the subscriber's message.
                     _logger.LogWarning(
-                        "200031:SMPP {CommandType} mobile-originated message processing failed with {ExceptionType} after the message was rejected for redelivery",
+                        "200031:SMPP {CommandType} inbound message processing failed with {ExceptionType} after the message was rejected for redelivery",
                         commandType, failure.GetType().Name);
                 },
                 CancellationToken.None,
@@ -828,7 +813,7 @@ namespace JamaaTech.Smpp.Net.Client
         private void LogRejectedMessage(CommandType commandType, Exception failure) =>
             // The type only: the receiver's exception may describe the subscriber's message.
             _logger.LogWarning(
-                "200029:SMPP {CommandType} mobile-originated message processing failed with {ExceptionType}; rejected with ESME_RX_T_APPN so the SMSC can redeliver it",
+                "200029:SMPP {CommandType} inbound message processing failed with {ExceptionType}; rejected with ESME_RX_T_APPN so the SMSC can redeliver it",
                 commandType, failure.GetType().Name);
 
         private static ResponsePDU RejectForRedelivery(SingleDestinationPDU pdu)

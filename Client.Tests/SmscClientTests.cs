@@ -1,69 +1,45 @@
 using JamaaTech.Smpp.Net.Lib;
 using JamaaTech.Smpp.Net.Lib.Protocol;
-using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
-using Moq;
+using FakeSmsc = Elyfe.Smpp.Client.Tests.DeliverSmClassificationTests.FakeSmsc;
 
 namespace Elyfe.Smpp.Client.Tests;
 
 public class SmscClientTests
 {
-    private readonly Mock<ILogger<SmscClient>> _mockLogger;
-    private readonly IOptions<SmscOptions> _options;
-    private readonly Mock<SmppClientSession> _mockSession;
-    private readonly SmppEncodingService _encodingService;
+    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
 
-    private class TestableSmscClient : SmscClient
-    {
-        private readonly Mock<SmppClientSession> _mockSession;
-
-        public TestableSmscClient(
-            ILogger<SmscClient> logger,
-            IOptions<SmscOptions> options,
-            Mock<SmppClientSession> mockSession) : base(logger, options)
+    private static SmscClient CreateClient(FakeSmsc peer) =>
+        new(NullLogger<SmscClient>.Instance, Options.Create(new SmscOptions
         {
-            _mockSession = mockSession;
-        }
-
-        protected override SmppClientSession CreateAndBindSession(SessionBindInfo bindInfo, SmppEncodingService encodingService)
-        {
-            return _mockSession.Object;
-        }
-    }
-
-    public SmscClientTests()
-    {
-        _mockLogger = new Mock<ILogger<SmscClient>>();
-        _encodingService = new SmppEncodingService();
-        _options = Options.Create(new SmscOptions
-        {
-            Host = "localhost",
-            Port = 2775,
+            Host = "127.0.0.1",
+            Port = peer.Port,
             SystemId = "test",
             Password = "test",
             Reconnect = false
-        });
+        }));
 
-        _mockSession = new Mock<SmppClientSession>(_encodingService);
-    }
+    private static Task ConnectAsync(FakeSmsc peer, SmscClient client) =>
+        Task.WhenAll(peer.AcceptBindAsync(), Task.Run(() => client.ConnectAsync())).WaitAsync(Timeout);
 
     [Fact]
-    public void InitialState_ShouldBeClosed()
+    public async Task InitialState_ShouldBeClosed()
     {
-        var client = new TestableSmscClient(_mockLogger.Object, _options, _mockSession);
+        await using var peer = new FakeSmsc();
+        using var client = CreateClient(peer);
         Assert.Equal(SmppConnectionState.Closed, client.ConnectionState);
     }
 
     [Fact]
     public async Task ConnectAsync_WhenClosed_ShouldTransitionToBound()
     {
-        var client = new TestableSmscClient(_mockLogger.Object, _options, _mockSession);
+        await using var peer = new FakeSmsc();
+        using var client = CreateClient(peer);
         var states = new List<SmppConnectionState>();
         client.ConnectionStateChanged += (_, e) => states.Add(e.NewState);
 
-        _mockSession.Setup(s => s.State).Returns(SmppSessionState.Open);
-
-        await client.ConnectAsync();
+        await ConnectAsync(peer, client);
 
         Assert.Equal(SmppConnectionState.Bound, client.ConnectionState);
         Assert.Equal(new[] { SmppConnectionState.Connecting, SmppConnectionState.Bound }, states);
@@ -72,64 +48,140 @@ public class SmscClientTests
     [Fact]
     public async Task DisconnectAsync_WhenBound_ShouldTransitionToClosed()
     {
-        var client = new TestableSmscClient(_mockLogger.Object, _options, _mockSession);
-        
-        _mockSession.Setup(s => s.State).Returns(SmppSessionState.Open);
-        await client.ConnectAsync();
+        await using var peer = new FakeSmsc();
+        using var client = CreateClient(peer);
+        await ConnectAsync(peer, client);
 
         var states = new List<SmppConnectionState>();
-        client.ConnectionStateChanged += (_, e) => states.Add(e.NewState);
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.ConnectionStateChanged += (_, e) =>
+        {
+            states.Add(e.NewState);
+            if (e.NewState == SmppConnectionState.Closed) closed.TrySetResult();
+        };
 
         await client.DisconnectAsync();
-        _mockSession.Raise(s => s.SessionClosed += null, new SmppSessionClosedEventArgs(SmppSessionCloseReason.EndSessionCalled, null));
+        await Task.WhenAll(closed.Task, peer.Ended).WaitAsync(Timeout);
 
         Assert.Equal(SmppConnectionState.Closed, client.ConnectionState);
-        Assert.Contains(SmppConnectionState.Unbinding, states);
-        Assert.Contains(SmppConnectionState.Closed, states);
+        Assert.Equal(new[] { SmppConnectionState.Unbinding, SmppConnectionState.Closed }, states);
+    }
+
+    [Theory]
+    [InlineData(SmppConnectionState.Connecting)]
+    [InlineData(SmppConnectionState.Bound)]
+    [InlineData(SmppConnectionState.Unbinding)]
+    [InlineData(SmppConnectionState.Closed)]
+    public async Task A_failing_state_observer_cannot_strand_a_bind_or_disconnect(SmppConnectionState failingState)
+    {
+        await using var peer = new FakeSmsc();
+        using var client = CreateClient(peer);
+        var observed = new List<SmppConnectionState>();
+        client.ConnectionStateChanged += (_, e) =>
+        {
+            if (e.NewState == failingState) throw new InvalidOperationException("observer failed");
+        };
+        client.ConnectionStateChanged += (_, e) => observed.Add(e.NewState);
+
+        await ConnectAsync(peer, client);
+        await client.DisconnectAsync();
+        await peer.Ended.WaitAsync(Timeout);
+
+        Assert.Equal(SmppConnectionState.Closed, client.ConnectionState);
+        Assert.Equal(new[] { SmppConnectionState.Connecting, SmppConnectionState.Bound,
+            SmppConnectionState.Unbinding, SmppConnectionState.Closed }, observed);
+    }
+
+    [Fact]
+    public async Task A_state_observer_can_wait_for_a_disconnect_on_another_thread()
+    {
+        await using var peer = new FakeSmsc();
+        using var client = CreateClient(peer);
+        using var resume = new ManualResetEventSlim();
+        var bound = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observed = new System.Collections.Concurrent.ConcurrentQueue<SmppConnectionState>();
+        client.ConnectionStateChanged += (_, e) =>
+        {
+            observed.Enqueue(e.NewState);
+            if (e.NewState != SmppConnectionState.Bound) return;
+            bound.TrySetResult();
+            resume.Wait(Timeout + Timeout);
+        };
+
+        var connect = Task.WhenAll(peer.AcceptBindAsync(), Task.Run(() => client.ConnectAsync()));
+        await bound.Task.WaitAsync(Timeout);
+        var disconnect = Task.Run(() => client.DisconnectAsync());
+        try { await disconnect.WaitAsync(Timeout); }
+        finally
+        {
+            resume.Set();
+            await Task.WhenAll(connect, disconnect).WaitAsync(Timeout);
+        }
+
+        await peer.Ended.WaitAsync(Timeout);
+        Assert.Equal(SmppConnectionState.Closed, client.ConnectionState);
+        Assert.Equal(new[] { SmppConnectionState.Connecting, SmppConnectionState.Bound,
+            SmppConnectionState.Unbinding, SmppConnectionState.Closed }, observed);
+    }
+
+    [Fact]
+    public async Task Disconnect_while_binding_cannot_publish_a_late_session()
+    {
+        await using var peer = new FakeSmsc();
+        using var client = CreateClient(peer);
+        var states = new System.Collections.Concurrent.ConcurrentQueue<SmppConnectionState>();
+        client.ConnectionStateChanged += (_, e) => states.Enqueue(e.NewState);
+        var pending = Task.Run(() => client.ConnectAsync());
+        var request = await peer.AcceptBindRequestAsync().WaitAsync(Timeout);
+        await client.DisconnectAsync();
+        await peer.RespondToBindAsync(request);
+
+        await pending.WaitAsync(Timeout);
+        Assert.Equal(SmppConnectionState.Closed, client.ConnectionState);
+        Assert.DoesNotContain(SmppConnectionState.Bound, states);
+        Assert.True(await peer.SessionEndsAsync(Timeout));
     }
 
     [Fact]
     public async Task SendSmsAsync_WhenNotBound_ShouldThrowInvalidOperationException()
     {
-        var client = new TestableSmscClient(_mockLogger.Object, _options, _mockSession);
-        var pdu = new SubmitSm(_encodingService);
-
+        await using var peer = new FakeSmsc();
+        using var client = CreateClient(peer);
+        var pdu = new SubmitSm(new SmppEncodingService());
         await Assert.ThrowsAsync<InvalidOperationException>(() => client.SendSingleSmsAsync(pdu));
     }
 
     [Fact]
     public async Task SendSmsAsync_WhenBound_ShouldCallSessionSendPdu()
     {
-        var client = new TestableSmscClient(_mockLogger.Object, _options, _mockSession);
-        _mockSession.Setup(s => s.State).Returns(SmppSessionState.Open);
-        await client.ConnectAsync();
+        await using var peer = new FakeSmsc();
+        using var client = CreateClient(peer);
+        await ConnectAsync(peer, client);
+        var pdu = new SubmitSm(new SmppEncodingService());
+        pdu.SourceAddress.Address = "1000";
+        pdu.DestinationAddress.Address = "2000";
+        pdu.SetMessageText("test", DataCoding.ASCII);
 
-        var pdu = new SubmitSm(_encodingService);
-        var expectedResponse = pdu.CreateDefaultResponse();
-        _mockSession.Setup(s => s.SendPdu(pdu)).Returns(expectedResponse);
+        var response = await client.SendSingleSmsAsync(pdu).WaitAsync(Timeout);
 
-        var response = await client.SendSingleSmsAsync(pdu);
-
-        _mockSession.Verify(s => s.SendPdu(pdu), Times.Once);
-        Assert.Same(expectedResponse, response);
+        Assert.Equal(1, peer.Submissions);
+        Assert.Equal("loopback-response", response.MessageID);
+        Assert.Equal(pdu.Header.SequenceNumber, response.Header.SequenceNumber);
     }
 
     [Fact]
     public async Task OnPduReceived_WithDeliverSm_ShouldRaiseDeliverSmReceivedEvent()
     {
-        var client = new TestableSmscClient(_mockLogger.Object, _options, _mockSession);
-        _mockSession.Setup(s => s.State).Returns(SmppSessionState.Open);
-        await client.ConnectAsync();
+        await using var peer = new FakeSmsc();
+        using var client = CreateClient(peer);
+        await ConnectAsync(peer, client);
 
-        DeliverSmEventArgs? receivedArgs = null;
-        client.DeliverSmReceived += (_, e) => { receivedArgs = e; };
+        var received = new TaskCompletionSource<DeliverSmEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.DeliverSmReceived += (_, e) => received.TrySetResult(e);
+        var response = await peer.PushAsync(CommandType.DeliverSm, EsmClass.Default, "test-message");
+        var args = await received.Task.WaitAsync(Timeout);
 
-        var deliverSmPdu = new DeliverSm(_encodingService);
-        var pduReceivedEventArgs = new PduReceivedEventArgs(deliverSmPdu);
-
-        _mockSession.Raise(s => s.PduReceived += null, pduReceivedEventArgs);
-
-        Assert.NotNull(receivedArgs);
-        Assert.Same(deliverSmPdu, receivedArgs.Pdu);
+        Assert.Equal("test-message", args.Pdu.GetMessageText());
+        Assert.Equal(response.Header.SequenceNumber, args.Pdu.Header.SequenceNumber);
     }
 }

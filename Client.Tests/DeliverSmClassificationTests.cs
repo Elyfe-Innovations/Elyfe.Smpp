@@ -66,6 +66,50 @@ public class DeliverSmClassificationTests
         Assert.Equal(previous, SmppClient.ClassifyDelivery((EsmClass)esmClass));
     }
 
+    [Theory]
+    [InlineData(EsmClass.Default)]
+    [InlineData(EsmClass.DeliveryReceipt)]
+    public async Task Debug_logging_keeps_inbound_content_and_addresses_private(EsmClass kind)
+    {
+        await using var harness = await Harness.StartAsync();
+        var response = await harness.Smsc.PushAsync(CommandType.DeliverSm, kind, CodeText);
+        Assert.Equal(SmppErrorCode.ESME_ROK, response.Header.ErrorCode);
+        Assert.Contains(harness.Logs.Entries, entry => entry.Level == LogLevel.Debug);
+        Assert.All(harness.Logs.Entries, entry =>
+        {
+            Assert.DoesNotContain(Subscriber, entry.Message);
+            Assert.DoesNotContain(CodeText, entry.Message);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Failed_send_reports_the_original_error_without_serializing_a_second_time(bool asynchronous)
+    {
+        await using var harness = await Harness.StartAsync();
+        var pdu = new FailedSubmission();
+        IOException error;
+        if (asynchronous)
+            error = await Assert.ThrowsAsync<IOException>(() => harness.Client.SendPduAsync(pdu, 500));
+        else
+            error = Assert.Throws<IOException>(() => harness.Client.SendPdu(pdu, 500));
+        Assert.Same(pdu.Failure, error);
+        Assert.Equal(1, pdu.Attempts);
+    }
+
+    private sealed class FailedSubmission : SubmitSm
+    {
+        public FailedSubmission() : base(new SmppEncodingService()) { }
+        public int Attempts { get; private set; }
+        public IOException Failure { get; } = new IOException("Serialization failed.");
+        public override byte[] GetBytes()
+        {
+            if (++Attempts == 1) throw Failure;
+            throw new InvalidOperationException("The send path tried to rebuild a failed packet for logging.");
+        }
+    }
+
     [Fact]
     public async Task A_deliver_sm_from_a_subscriber_raises_MessageReceived()
     {
@@ -104,6 +148,57 @@ public class DeliverSmClassificationTests
         Assert.Equal(SmppErrorCode.ESME_ROK, response.Header.ErrorCode);
         await harness.WaitUntilAsync(() => !harness.Delivered.IsEmpty);
         Assert.Empty(harness.Received);
+    }
+
+    [Fact]
+    public async Task Deferred_receipt_waits_for_all_handlers_before_success()
+    {
+        var recorded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var processed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var harness = await Harness.StartAsync(onDelivered: (_, e) =>
+        {
+            e.DeferAcknowledgement(recorded.Task);
+            e.DeferAcknowledgement(processed.Task);
+        });
+
+        var push = harness.Smsc.PushAsync(CommandType.DeliverSm, EsmClass.DeliveryReceipt, "id:1 stat:DELIVRD");
+        await harness.WaitUntilAsync(() => !harness.Delivered.IsEmpty);
+        recorded.SetResult();
+        Assert.NotSame(push, await Task.WhenAny(push, Task.Delay(300)));
+        processed.SetResult();
+        Assert.Equal(SmppErrorCode.ESME_ROK, (await push).Header.ErrorCode);
+        Assert.Empty(harness.Received);
+    }
+
+    [Theory]
+    [InlineData("throw")]
+    [InlineData("fault")]
+    [InlineData("timeout")]
+    [InlineData("cancel")]
+    public async Task Unprocessed_receipts_request_redelivery_without_logging_content(string failure)
+    {
+        var processing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var harness = await Harness.StartAsync(acknowledgementTimeout: 300, onDelivered: (_, e) =>
+        {
+            var error = new InvalidOperationException($"receipt contained {Subscriber} {CodeText}");
+            if (failure == "throw") throw error;
+            if (failure == "fault") processing.SetException(error);
+            if (failure == "cancel") processing.SetCanceled();
+            e.DeferAcknowledgement(processing.Task);
+        });
+
+        var response = await harness.Smsc.PushAsync(CommandType.DeliverSm, EsmClass.DeliveryReceipt, CodeText);
+        Assert.Equal(SmppErrorCode.ESME_RX_T_APPN, response.Header.ErrorCode);
+        processing.TrySetResult();
+        harness.AssertNoLogAboveDebugContains(Subscriber, CodeText);
+    }
+
+    [Fact]
+    public async Task An_unsubscribed_receipt_keeps_the_default_acknowledgement()
+    {
+        await using var harness = await Harness.StartAsync(subscribe: false);
+        var response = await harness.Smsc.PushAsync(CommandType.DeliverSm, EsmClass.DeliveryReceipt, "id:1 stat:DELIVRD");
+        Assert.Equal(SmppErrorCode.ESME_ROK, response.Header.ErrorCode);
     }
 
     [Fact]
@@ -455,13 +550,15 @@ public class DeliverSmClassificationTests
             client.MessageDelivered += (_, e) => Delivered.Enqueue((TextMessage)e.ShortMessage);
         }
 
+        public SmppClient Client => _client;
         public FakeSmsc Smsc { get; }
         public CapturingLoggerFactory Logs { get; }
         public ConcurrentQueue<TextMessage> Received { get; } = new();
         public ConcurrentQueue<TextMessage> Delivered { get; } = new();
 
         public static async Task<Harness> StartAsync(bool subscribe = true,
-            EventHandler<MessageEventArgs>? onReceived = null, int acknowledgementTimeout = 10000)
+            EventHandler<MessageEventArgs>? onReceived = null, int acknowledgementTimeout = 10000,
+            EventHandler<MessageEventArgs>? onDelivered = null)
         {
             var smsc = new FakeSmsc();
             var logs = new CapturingLoggerFactory();
@@ -482,6 +579,8 @@ public class DeliverSmClassificationTests
                 }
             };
             var harness = new Harness(client, smsc, logs, subscribe, onReceived);
+            if (onDelivered is not null)
+                client.MessageDelivered += onDelivered;
             var bound = smsc.AcceptBindAsync();
             await Task.Run(() => client.ForceConnect(5000));
             await bound;
@@ -531,7 +630,7 @@ public class DeliverSmClassificationTests
     /// Just enough of an SMSC: accepts one transceiver bind, answers enquire_link, and pushes
     /// deliver_sm / data_sm PDUs, returning the client's response to each.
     /// </summary>
-    private sealed class FakeSmsc : IAsyncDisposable
+    internal sealed class FakeSmsc : IAsyncDisposable
     {
         private readonly SmppEncodingService _encoding = new();
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
@@ -542,6 +641,8 @@ public class DeliverSmClassificationTests
         private NetworkStream? _stream;
         private Task? _reader;
         private uint _sequence = 1000;
+
+        public int Submissions { get; private set; }
 
         public FakeSmsc() => _listener.Start();
 
@@ -641,8 +742,18 @@ public class DeliverSmClassificationTests
                 {
                     var pdu = await ReadAsync(_stop.Token);
                     if (pdu.Header.CommandType == CommandType.UnBind)
+                    {
                         _ended.TrySetResult();
-                    if (pdu.Header.CommandType == CommandType.EnquireLink)
+                        await WriteAsync(((RequestPDU)pdu).CreateDefaultResponse());
+                    }
+                    else if (pdu is SubmitSm submit)
+                    {
+                        Submissions++;
+                        var response = (SubmitSmResp)submit.CreateDefaultResponse();
+                        response.MessageID = "loopback-response";
+                        await WriteAsync(response);
+                    }
+                    else if (pdu.Header.CommandType == CommandType.EnquireLink)
                         await WriteAsync(((RequestPDU)pdu).CreateDefaultResponse());
                     else if (_pending.TryRemove(pdu.Header.SequenceNumber, out var waiter))
                         waiter.TrySetResult(pdu);
