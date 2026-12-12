@@ -15,7 +15,9 @@ public class SmscClient : ISmscClient
     private readonly SmscOptions _options;
     private SmppClientSession? _session;
     private Timer? _reconnectTimer;
-    private SmppConnectionState _connectionState;
+    private volatile SmppConnectionState _connectionState;
+    private long _generation;
+    private bool _disposed;
     private readonly Lock _syncRoot = new();
 
     public SmppConnectionState ConnectionState => _connectionState;
@@ -32,21 +34,31 @@ public class SmscClient : ISmscClient
 
     public Task ConnectAsync(CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        return ConnectCore(null);
+    }
+
+    private Task ConnectCore(long? retryGeneration)
+    {
+        long generation;
         lock (_syncRoot)
         {
+            if (retryGeneration.HasValue && retryGeneration != _generation)
+                return Task.CompletedTask;
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (_connectionState != SmppConnectionState.Closed)
             {
                 _logger.LogWarning("ConnectAsync called while not in a closed state. Current state: {ConnectionState}", _connectionState);
                 return Task.CompletedTask;
             }
 
+            generation = ++_generation;
+            StopReconnectTimer();
             ChangeState(SmppConnectionState.Connecting);
         }
 
         try
         {
-            StopReconnectTimer();
-
             var bindInfo = new SessionBindInfo
             {
                 ServerName = _options.Host,
@@ -57,20 +69,34 @@ public class SmscClient : ISmscClient
             var encodingService = new SmppEncodingService();
 
             _logger.LogInformation("Binding SMPP session...");
-            _session = CreateAndBindSession(bindInfo, encodingService);
-            _logger.LogInformation("SMPP session bound successfully.");
+            var session = CreateAndBindSession(bindInfo, encodingService);
+            lock (_syncRoot)
+            {
+                if (_generation == generation)
+                {
+                    session.SessionClosed += OnSessionClosed;
+                    session.PduReceived += OnPduReceived;
+                    if (session.State == SmppSessionState.Closed)
+                        throw new InvalidOperationException("The SMPP session ended during binding.");
+                    _session = session;
+                    ChangeState(SmppConnectionState.Bound);
+                    return Task.CompletedTask;
+                }
+            }
 
-            _session.SessionClosed += OnSessionClosed;
-            _session.PduReceived += OnPduReceived;
-
-            ChangeState(SmppConnectionState.Bound);
+            // A disconnect or disposal won while the synchronous bind was in flight.
+            session.EndSession();
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to bind SMPP session.");
-            _session = null; 
-            ChangeState(SmppConnectionState.Closed);
-            StartReconnectTimer();
+            lock (_syncRoot)
+            {
+                if (_generation != generation) return Task.CompletedTask;
+                _logger.LogError("SMPP binding failed ({ErrorType}).", ex.GetType().Name);
+                _session = null;
+                ChangeState(SmppConnectionState.Closed);
+                StartReconnectTimer(generation);
+            }
             throw;
         }
 
@@ -79,31 +105,44 @@ public class SmscClient : ISmscClient
 
     public Task DisconnectAsync(CancellationToken cancellationToken = default)
     {
+        SmppClientSession? session;
         lock (_syncRoot)
         {
-            if (_connectionState == SmppConnectionState.Closed)
-            {
+            StopReconnectTimer();
+            if (_connectionState == SmppConnectionState.Unbinding)
                 return Task.CompletedTask;
+            ++_generation;
+            if (_connectionState == SmppConnectionState.Closed)
+                return Task.CompletedTask;
+
+            session = _session;
+            _session = null;
+            if (session is not null)
+            {
+                session.SessionClosed -= OnSessionClosed;
+                session.PduReceived -= OnPduReceived;
             }
+            ChangeState(SmppConnectionState.Unbinding);
         }
 
-        StopReconnectTimer();
-        _session?.EndSession();
-
+        try { session?.EndSession(); }
+        finally { ChangeState(SmppConnectionState.Closed); }
         return Task.CompletedTask;
     }
 
-    public Task<SubmitSmResp> SendSingleSmsAsync(SubmitSm pdu, CancellationToken cancellationToken = default)
+    public async Task<SubmitSmResp> SendSingleSmsAsync(SubmitSm pdu, CancellationToken cancellationToken = default)
     {
-        if (ConnectionState != SmppConnectionState.Bound)
-            throw new InvalidOperationException($"Cannot send SMS while connection state is {ConnectionState}. Client must be bound.");
+        SmppClientSession session;
+        lock (_syncRoot)
+        {
+            if (_connectionState != SmppConnectionState.Bound || _session is null)
+                throw new InvalidOperationException($"Cannot send SMS while connection state is {_connectionState}. Client must be bound.");
+            session = _session;
+        }
 
-        if (_session == null)
-            throw new InvalidOperationException("Session is not initialized. Cannot send SMS.");
-
-        _logger.LogDebug("Sending SubmitSm: {Pdu}", pdu);
-
-        return Task.Run(() => (SubmitSmResp)_session.SendPdu(pdu, 30000), cancellationToken); 
+        _logger.LogDebug("Sending SubmitSm sequence {SequenceNumber}", pdu.Header.SequenceNumber);
+        var response = await session.SendPduAsync(pdu, 30000, cancellationToken).ConfigureAwait(false);
+        return response as SubmitSmResp ?? throw new InvalidOperationException("Unexpected response to submit_sm.");
     }
 
     protected virtual SmppClientSession CreateAndBindSession(SessionBindInfo bindInfo, SmppEncodingService encodingService)
@@ -113,17 +152,18 @@ public class SmscClient : ISmscClient
 
     private void OnSessionClosed(object? sender, SmppSessionClosedEventArgs e)
     {
-        _logger.LogInformation("SMPP session closed. Reason: {Reason}", e.Reason);
-
-        if (e.Exception != null)
+        lock (_syncRoot)
         {
-            _logger.LogError(e.Exception, "The SMPP session was closed due to an exception.");
+            if (_session is null || !ReferenceEquals(sender, _session)) return;
+            var generation = _generation;
+            _session.SessionClosed -= OnSessionClosed;
+            _session.PduReceived -= OnPduReceived;
+            _session = null;
+            _logger.LogInformation("SMPP session closed. Reason: {Reason}", e.Reason);
+            ChangeState(SmppConnectionState.Closed);
+            if (e.Reason == SmppSessionCloseReason.TcpIpSessionError)
+                StartReconnectTimer(generation);
         }
-
-        ChangeState(SmppConnectionState.Closed);
-        
-        if (e.Reason == SmppSessionCloseReason.TcpIpSessionError)
-            StartReconnectTimer();
     }
 
     private void OnPduReceived(object? sender, PduReceivedEventArgs e)
@@ -147,40 +187,22 @@ public class SmscClient : ISmscClient
         ConnectionStateChanged?.Invoke(this, new SmppConnectionStateChangedEventArgs(newState, oldState));
     }
 
-    private void StartReconnectTimer()
+    // Called under _syncRoot. A queued callback must not reconnect after an explicit disconnect.
+    private void StartReconnectTimer(long generation)
     {
-        if (!_options.Reconnect || _options.ReconnectInterval <= 0) return;
-
-        lock (_syncRoot)
+        if (!_options.Reconnect || _options.ReconnectInterval <= 0 || _disposed || generation != _generation) return;
+        StopReconnectTimer();
+        _reconnectTimer = new Timer(_ =>
         {
-            if (_reconnectTimer == null)
-            {
-                _reconnectTimer = new Timer(async _ => await ReconnectAsync(), null, _options.ReconnectInterval, Timeout.Infinite);
-                _logger.LogInformation("Reconnect timer started. Will attempt to reconnect in {ReconnectInterval}ms.", _options.ReconnectInterval);
-            }
-            else
-            {
-                _reconnectTimer.Change(_options.ReconnectInterval, Timeout.Infinite);
-            }
-        }
+            try { ConnectCore(generation).GetAwaiter().GetResult(); }
+            catch (Exception ex) { _logger.LogError("Reconnect attempt failed ({ErrorType}).", ex.GetType().Name); }
+        }, null, _options.ReconnectInterval, Timeout.Infinite);
     }
 
     private void StopReconnectTimer()
     {
-        _reconnectTimer?.Change(Timeout.Infinite, Timeout.Infinite);
-    }
-
-    private async Task ReconnectAsync()
-    {
-        _logger.LogInformation("Attempting to reconnect...");
-        try
-        {
-            await ConnectAsync();
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Reconnect attempt failed.");
-        }
+        _reconnectTimer?.Dispose();
+        _reconnectTimer = null;
     }
 
     public void Dispose()
@@ -193,11 +215,9 @@ public class SmscClient : ISmscClient
     {
         if (disposing)
         {
-            StopReconnectTimer();
-            _reconnectTimer?.Dispose();
-            _session?.EndSession();
-            _session = null;
-            ChangeState(SmppConnectionState.Closed);
+            lock (_syncRoot)
+                _disposed = true;
+            DisconnectAsync().GetAwaiter().GetResult();
         }
     }
 }
