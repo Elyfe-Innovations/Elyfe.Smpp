@@ -68,6 +68,24 @@ public class SmscClientTests
     }
 
     [Fact]
+    public async Task Disconnect_while_binding_cannot_publish_a_late_session()
+    {
+        await using var peer = new FakeSmsc();
+        using var client = CreateClient(peer);
+        var states = new System.Collections.Concurrent.ConcurrentQueue<SmppConnectionState>();
+        client.ConnectionStateChanged += (_, e) => states.Enqueue(e.NewState);
+        var pending = Task.Run(() => client.ConnectAsync());
+        var request = await peer.AcceptBindRequestAsync().WaitAsync(Timeout);
+        await client.DisconnectAsync();
+        await peer.RespondToBindAsync(request);
+
+        await pending.WaitAsync(Timeout);
+        Assert.Equal(SmppConnectionState.Closed, client.ConnectionState);
+        Assert.DoesNotContain(SmppConnectionState.Bound, states);
+        Assert.True(await peer.SessionEndsAsync(Timeout));
+    }
+
+    [Fact]
     public async Task SendSmsAsync_WhenNotBound_ShouldThrowInvalidOperationException()
     {
         await using var peer = new FakeSmsc();
