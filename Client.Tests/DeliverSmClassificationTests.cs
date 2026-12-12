@@ -630,7 +630,7 @@ public class DeliverSmClassificationTests
     /// Just enough of an SMSC: accepts one transceiver bind, answers enquire_link, and pushes
     /// deliver_sm / data_sm PDUs, returning the client's response to each.
     /// </summary>
-    private sealed class FakeSmsc : IAsyncDisposable
+    internal sealed class FakeSmsc : IAsyncDisposable
     {
         private readonly SmppEncodingService _encoding = new();
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
@@ -641,6 +641,8 @@ public class DeliverSmClassificationTests
         private NetworkStream? _stream;
         private Task? _reader;
         private uint _sequence = 1000;
+
+        public int Submissions { get; private set; }
 
         public FakeSmsc() => _listener.Start();
 
@@ -740,8 +742,18 @@ public class DeliverSmClassificationTests
                 {
                     var pdu = await ReadAsync(_stop.Token);
                     if (pdu.Header.CommandType == CommandType.UnBind)
+                    {
                         _ended.TrySetResult();
-                    if (pdu.Header.CommandType == CommandType.EnquireLink)
+                        await WriteAsync(((RequestPDU)pdu).CreateDefaultResponse());
+                    }
+                    else if (pdu is SubmitSm submit)
+                    {
+                        Submissions++;
+                        var response = (SubmitSmResp)submit.CreateDefaultResponse();
+                        response.MessageID = "loopback-response";
+                        await WriteAsync(response);
+                    }
+                    else if (pdu.Header.CommandType == CommandType.EnquireLink)
                         await WriteAsync(((RequestPDU)pdu).CreateDefaultResponse());
                     else if (_pending.TryRemove(pdu.Header.SequenceNumber, out var waiter))
                         waiter.TrySetResult(pdu);
