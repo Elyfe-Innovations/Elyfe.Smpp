@@ -1,7 +1,7 @@
 using JamaaTech.Smpp.Net.Lib;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using System.Net.Sockets;
+using System.Collections.Generic;
 using JamaaTech.Smpp.Net.Lib.Protocol;
 using System.Threading;
 using System;
@@ -19,6 +19,8 @@ public class SmscClient : ISmscClient
     private long _generation;
     private bool _disposed;
     private readonly Lock _syncRoot = new();
+    private readonly Queue<SmppConnectionStateChangedEventArgs> _stateChanges = new();
+    private bool _notifying;
 
     public SmppConnectionState ConnectionState => _connectionState;
 
@@ -54,9 +56,13 @@ public class SmscClient : ISmscClient
 
             generation = ++_generation;
             StopReconnectTimer();
-            ChangeState(SmppConnectionState.Connecting);
+            QueueState(SmppConnectionState.Connecting);
         }
+        PublishChanges();
+        lock (_syncRoot)
+            if (generation != _generation) return Task.CompletedTask;
 
+        SmppClientSession session;
         try
         {
             var bindInfo = new SessionBindInfo
@@ -69,7 +75,7 @@ public class SmscClient : ISmscClient
             var encodingService = new SmppEncodingService();
 
             _logger.LogInformation("Binding SMPP session...");
-            var session = CreateAndBindSession(bindInfo, encodingService);
+            session = CreateAndBindSession(bindInfo, encodingService);
             lock (_syncRoot)
             {
                 if (_generation == generation)
@@ -77,15 +83,16 @@ public class SmscClient : ISmscClient
                     session.SessionClosed += OnSessionClosed;
                     session.PduReceived += OnPduReceived;
                     if (session.State == SmppSessionState.Closed)
+                    {
+                        session.SessionClosed -= OnSessionClosed;
+                        session.PduReceived -= OnPduReceived;
                         throw new InvalidOperationException("The SMPP session ended during binding.");
+                    }
                     _session = session;
-                    ChangeState(SmppConnectionState.Bound);
+                    QueueState(SmppConnectionState.Bound);
                     return Task.CompletedTask;
                 }
             }
-
-            // A disconnect or disposal won while the synchronous bind was in flight.
-            session.EndSession();
         }
         catch (Exception ex)
         {
@@ -93,13 +100,16 @@ public class SmscClient : ISmscClient
             {
                 if (_generation != generation) return Task.CompletedTask;
                 _logger.LogError("SMPP binding failed ({ErrorType}).", ex.GetType().Name);
-                _session = null;
-                ChangeState(SmppConnectionState.Closed);
+                QueueState(SmppConnectionState.Closed);
                 StartReconnectTimer(generation);
             }
             throw;
         }
+        finally { PublishChanges(); }
 
+        // A disconnect or disposal won while the synchronous bind was in flight.
+        // A transport cleanup failure must reach the caller, not be mistaken for a failed bind.
+        session.EndSession();
         return Task.CompletedTask;
     }
 
@@ -122,11 +132,19 @@ public class SmscClient : ISmscClient
                 session.SessionClosed -= OnSessionClosed;
                 session.PduReceived -= OnPduReceived;
             }
-            ChangeState(SmppConnectionState.Unbinding);
+            QueueState(SmppConnectionState.Unbinding);
         }
 
-        try { session?.EndSession(); }
-        finally { ChangeState(SmppConnectionState.Closed); }
+        try { PublishChanges(); }
+        finally
+        {
+            try { session?.EndSession(); }
+            finally
+            {
+                lock (_syncRoot) QueueState(SmppConnectionState.Closed);
+                PublishChanges();
+            }
+        }
         return Task.CompletedTask;
     }
 
@@ -160,10 +178,11 @@ public class SmscClient : ISmscClient
             _session.PduReceived -= OnPduReceived;
             _session = null;
             _logger.LogInformation("SMPP session closed. Reason: {Reason}", e.Reason);
-            ChangeState(SmppConnectionState.Closed);
+            QueueState(SmppConnectionState.Closed);
             if (e.Reason == SmppSessionCloseReason.TcpIpSessionError)
                 StartReconnectTimer(generation);
         }
+        PublishChanges();
     }
 
     private void OnPduReceived(object? sender, PduReceivedEventArgs e)
@@ -175,16 +194,45 @@ public class SmscClient : ISmscClient
         }
     }
 
-    private void ChangeState(SmppConnectionState newState)
+    // Called under _syncRoot. Publish in order even when an observer itself disconnects.
+    private void QueueState(SmppConnectionState next)
     {
-        SmppConnectionState oldState;
+        if (_connectionState == next) return;
+        _stateChanges.Enqueue(new SmppConnectionStateChangedEventArgs(next, _connectionState));
+        _connectionState = next;
+    }
+
+    private void PublishChanges()
+    {
         lock (_syncRoot)
         {
-            if (_connectionState == newState) return;
-            oldState = _connectionState;
-            _connectionState = newState;
+            if (_notifying) return;
+            _notifying = true;
         }
-        ConnectionStateChanged?.Invoke(this, new SmppConnectionStateChangedEventArgs(newState, oldState));
+        while (true)
+        {
+            SmppConnectionStateChangedEventArgs args;
+            lock (_syncRoot)
+            {
+                if (_stateChanges.Count == 0)
+                {
+                    _notifying = false;
+                    return;
+                }
+                args = _stateChanges.Dequeue();
+            }
+
+            if (ConnectionStateChanged is not { } observers) continue;
+            foreach (EventHandler<SmppConnectionStateChangedEventArgs> observer in observers.GetInvocationList())
+            {
+                try { observer(this, args); }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning("SMPP state observer failed during {State} ({ErrorType}).",
+                        args.NewState, ex.GetType().Name);
+                }
+            }
+        }
     }
 
     // Called under _syncRoot. A queued callback must not reconnect after an explicit disconnect.
