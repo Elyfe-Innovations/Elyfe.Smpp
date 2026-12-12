@@ -67,6 +67,31 @@ public class SmscClientTests
         Assert.Equal(new[] { SmppConnectionState.Unbinding, SmppConnectionState.Closed }, states);
     }
 
+    [Theory]
+    [InlineData(SmppConnectionState.Connecting)]
+    [InlineData(SmppConnectionState.Bound)]
+    [InlineData(SmppConnectionState.Unbinding)]
+    [InlineData(SmppConnectionState.Closed)]
+    public async Task A_failing_state_observer_cannot_strand_a_bind_or_disconnect(SmppConnectionState failingState)
+    {
+        await using var peer = new FakeSmsc();
+        using var client = CreateClient(peer);
+        var observed = new List<SmppConnectionState>();
+        client.ConnectionStateChanged += (_, e) =>
+        {
+            if (e.NewState == failingState) throw new InvalidOperationException("observer failed");
+        };
+        client.ConnectionStateChanged += (_, e) => observed.Add(e.NewState);
+
+        await ConnectAsync(peer, client);
+        await client.DisconnectAsync();
+        await peer.Ended.WaitAsync(Timeout);
+
+        Assert.Equal(SmppConnectionState.Closed, client.ConnectionState);
+        Assert.Equal(new[] { SmppConnectionState.Connecting, SmppConnectionState.Bound,
+            SmppConnectionState.Unbinding, SmppConnectionState.Closed }, observed);
+    }
+
     [Fact]
     public async Task Disconnect_while_binding_cannot_publish_a_late_session()
     {
