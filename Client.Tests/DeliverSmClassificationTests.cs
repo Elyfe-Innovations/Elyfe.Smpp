@@ -66,6 +66,50 @@ public class DeliverSmClassificationTests
         Assert.Equal(previous, SmppClient.ClassifyDelivery((EsmClass)esmClass));
     }
 
+    [Theory]
+    [InlineData(EsmClass.Default)]
+    [InlineData(EsmClass.DeliveryReceipt)]
+    public async Task Debug_logging_keeps_inbound_content_and_addresses_private(EsmClass kind)
+    {
+        await using var harness = await Harness.StartAsync();
+        var response = await harness.Smsc.PushAsync(CommandType.DeliverSm, kind, CodeText);
+        Assert.Equal(SmppErrorCode.ESME_ROK, response.Header.ErrorCode);
+        Assert.Contains(harness.Logs.Entries, entry => entry.Level == LogLevel.Debug);
+        Assert.All(harness.Logs.Entries, entry =>
+        {
+            Assert.DoesNotContain(Subscriber, entry.Message);
+            Assert.DoesNotContain(CodeText, entry.Message);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Failed_send_reports_the_original_error_without_serializing_a_second_time(bool asynchronous)
+    {
+        await using var harness = await Harness.StartAsync();
+        var pdu = new FailedSubmission();
+        IOException error;
+        if (asynchronous)
+            error = await Assert.ThrowsAsync<IOException>(() => harness.Client.SendPduAsync(pdu, 500));
+        else
+            error = Assert.Throws<IOException>(() => harness.Client.SendPdu(pdu, 500));
+        Assert.Same(pdu.Failure, error);
+        Assert.Equal(1, pdu.Attempts);
+    }
+
+    private sealed class FailedSubmission : SubmitSm
+    {
+        public FailedSubmission() : base(new SmppEncodingService()) { }
+        public int Attempts { get; private set; }
+        public IOException Failure { get; } = new IOException("Serialization failed.");
+        public override byte[] GetBytes()
+        {
+            if (++Attempts == 1) throw Failure;
+            throw new InvalidOperationException("The send path tried to rebuild a failed packet for logging.");
+        }
+    }
+
     [Fact]
     public async Task A_deliver_sm_from_a_subscriber_raises_MessageReceived()
     {
@@ -506,6 +550,7 @@ public class DeliverSmClassificationTests
             client.MessageDelivered += (_, e) => Delivered.Enqueue((TextMessage)e.ShortMessage);
         }
 
+        public SmppClient Client => _client;
         public FakeSmsc Smsc { get; }
         public CapturingLoggerFactory Logs { get; }
         public ConcurrentQueue<TextMessage> Received { get; } = new();
